@@ -1,0 +1,6 @@
+{
+  "name": "PaperGenAI - Academic Portal",
+  "description": "Institutional AI-assisted syllabus-based question paper generation system and academic portal for MCA departments, faculty, HODs, and students.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
