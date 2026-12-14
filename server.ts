@@ -58,6 +58,7 @@ import {
 } from './src/types/index.ts';
 import { generateMarkingScheme } from './src/utils/schemeUtils.ts';
 import { computePaperDifficultyAnalysis } from './src/utils/difficultyUtils.ts';
+import { resolveCieExamInfo } from './src/utils/cieUtils.ts';
 import {
   computeQuestionBankAnalytics,
   analyticsToCsv,
@@ -677,12 +678,14 @@ function extractCourseOutcomesFromText(rawText: string) {
  */
 function parseModulesDeterministically(rawText: string, existingSubject: Subject) {
   const lines = String(rawText || '').split(/\r?\n/);
-  const moduleHeaderRegex = /^\s*(?:module|unit|chapter)[\s\-–—]*([0-9ivx]+)\s*[:\-–—]?\s*(.*)$/i;
+  const moduleHeaderRegex = /^\s*(?:module|unit|chapter)[\s\-–—]*([0-9]+(?:\.[0-9]+)?|[ivx]+)\s*[:\-–—]?\s*(.*)$/i;
   const endSectionRegex = /^\s*(?:IV\.?\s*COURSE\s+OUTCOMES|V\.?\s*CO[\s\-–]+PO|VI\.?\s*Assessment|VII\.?\s*Learning\s+Resources|Course\s+Outcomes\s*:?|Textbooks?\s*:|Reference\s+Books?\s*:)/i;
   const metadataNoiseLineRegex = /^\s*(?:\d+\s*Hrs?|Textbook\s*\d*\s*:|RBT\s*Levels?\s*:|CO[1-4]\b|\d{1,3})\s*$/i;
 
   interface RawSection {
     modNum: number;
+    hasHalfDecimal: boolean;
+    rawHeaderHalfNote: string;
     rawTitle: string;
     contentLines: string[];
   }
@@ -702,14 +705,23 @@ function parseModulesDeterministically(rawText: string, existingSubject: Subject
     const match = moduleHeaderRegex.exec(trimmed);
     if (match) {
       const modNumStr = match[1].toLowerCase();
+      const hasHalfDecimal = /\.5$/.test(modNumStr);
       let modNum = parseInt(modNumStr, 10);
       if (isNaN(modNum)) {
         const romanMap: Record<string, number> = { i: 1, ii: 2, iii: 3, iv: 4, v: 5 };
         modNum = romanMap[modNumStr] || 1;
       }
+      const rawTitleText = match[2].trim();
+      const halfHintMatch = /(2nd\s*half|second\s*half|1st\s*half|first\s*half|half\s*module|partial)/i.exec(rawTitleText);
       currentSection = {
         modNum,
-        rawTitle: cleanSyllabusMetadataNoise(match[2].trim()),
+        hasHalfDecimal,
+        rawHeaderHalfNote: hasHalfDecimal
+          ? `Half-module (${modNumStr}) portion covered`
+          : halfHintMatch
+          ? `${halfHintMatch[1]} portion covered`
+          : '',
+        rawTitle: cleanSyllabusMetadataNoise(rawTitleText),
         contentLines: [],
       };
       sections.push(currentSection);
@@ -723,17 +735,18 @@ function parseModulesDeterministically(rawText: string, existingSubject: Subject
   }
 
   if (sections.length === 0 && rawText) {
-    const inlineRegex = /(?:module|unit|chapter)[\s\-–—]*([0-9ivx]+)\s*[:\-–—]?/gi;
+    const inlineRegex = /(?:module|unit|chapter)[\s\-–—]*([0-9]+(?:\.[0-9]+)?|[ivx]+)\s*[:\-–—]?/gi;
     let m: RegExpExecArray | null;
-    const positions: { idx: number; modNum: number }[] = [];
+    const positions: { idx: number; modNum: number; hasHalfDecimal: boolean; rawToken: string }[] = [];
     while ((m = inlineRegex.exec(rawText)) !== null) {
       const numStr = m[1].toLowerCase();
+      const hasHalfDecimal = /\.5$/.test(numStr);
       let num = parseInt(numStr, 10);
       if (isNaN(num)) {
         const romanMap: Record<string, number> = { i: 1, ii: 2, iii: 3, iv: 4, v: 5 };
         num = romanMap[numStr] || 1;
       }
-      positions.push({ idx: m.index, modNum: num });
+      positions.push({ idx: m.index, modNum: num, hasHalfDecimal, rawToken: numStr });
     }
     for (let i = 0; i < positions.length; i++) {
       const nextIdx = i + 1 < positions.length ? positions[i + 1].idx : rawText.length;
@@ -744,10 +757,17 @@ function parseModulesDeterministically(rawText: string, existingSubject: Subject
         .filter((l) => l && !metadataNoiseLineRegex.test(l));
       const header = chunkLines[0] || '';
       const rawTitle = cleanSyllabusMetadataNoise(
-        header.replace(/(?:module|unit|chapter)[\s\-–—]*([0-9ivx]+)\s*[:\-–—]?/i, '').trim()
+        header.replace(/(?:module|unit|chapter)[\s\-–—]*([0-9]+(?:\.[0-9]+)?|[ivx]+)\s*[:\-–—]?/i, '').trim()
       );
+      const halfHintMatch = /(2nd\s*half|second\s*half|1st\s*half|first\s*half|half\s*module|partial)/i.exec(rawTitle);
       sections.push({
         modNum: positions[i].modNum,
+        hasHalfDecimal: positions[i].hasHalfDecimal,
+        rawHeaderHalfNote: positions[i].hasHalfDecimal
+          ? `Half-module (${positions[i].rawToken}) portion covered`
+          : halfHintMatch
+          ? `${halfHintMatch[1]} portion covered`
+          : '',
         rawTitle,
         contentLines: chunkLines.slice(1),
       });
@@ -756,8 +776,8 @@ function parseModulesDeterministically(rawText: string, existingSubject: Subject
 
   return sections.map((sec) => {
     const officialMod = existingSubject.modules.find((m) => m.moduleNumber === sec.modNum);
-    let isPartial = false;
-    let partialNote = '';
+    let isPartial = Boolean(sec.hasHalfDecimal || sec.rawHeaderHalfNote);
+    let partialNote = sec.rawHeaderHalfNote || '';
     const extractedTopics: string[] = [];
 
     const nonNoteLines: string[] = [];
@@ -767,6 +787,10 @@ function parseModulesDeterministically(rawText: string, existingSubject: Subject
         lower.includes('[note') ||
         lower.includes('partial') ||
         lower.includes('half covered') ||
+        lower.includes('2nd half') ||
+        lower.includes('second half') ||
+        lower.includes('1st half') ||
+        lower.includes('first half') ||
         lower.includes('excluded')
       ) {
         isPartial = true;
@@ -5539,6 +5563,11 @@ Return a valid JSON object matching this schema:
     subject.name
   );
 
+  const suggestedCieInfo = resolveCieExamInfo({
+    analyzedModules,
+    rawPastedSyllabus,
+  });
+
   const result: SyllabusAnalysisResult = {
     subjectId: subject.id,
     subjectName: subject.name,
@@ -5553,6 +5582,13 @@ Return a valid JSON object matching this schema:
       aiExtractedData.recommendation ||
       'Covered lecture portions analyzed. All official subject modules remain available for Examination Blueprint selection.',
     canProceedToBlueprint: Boolean(subject.modules && subject.modules.length > 0),
+    suggestedCie: {
+      cieNumber: suggestedCieInfo.cieNumber,
+      shortLabel: suggestedCieInfo.shortLabel,
+      displayLabel: suggestedCieInfo.displayLabel,
+      moduleRangeLabel: suggestedCieInfo.moduleRangeLabel,
+      reason: suggestedCieInfo.reason,
+    },
   };
 
   // Non-destructive audit log; approved official syllabus modules remain immutable unless HOD/Admin explicitly confirms an official update
@@ -5932,6 +5968,7 @@ async function generatePaperCore(options: any): Promise<GeneratedQuestionPaper> 
     excludeQuestionIds,
     paperCategory,
     selectedModules,
+    cieNumber: explicitCieNumber,
   } = options;
 
   if (!subjectId) {
@@ -6391,20 +6428,47 @@ async function generatePaperCore(options: any): Promise<GeneratedQuestionPaper> 
       ? 'CIE'
       : 'SEE_MODEL';
   const bType: ExamType = resolvedCategory === 'CIE' ? 'CIE' : 'SEE';
-  const categoryTag = resolvedCategory === 'SEE_MAIN' ? 'SEEMAIN' : resolvedCategory === 'SEE_MODEL' ? 'SEEMODEL' : 'CIE';
+  const cieInfo =
+    bType === 'CIE'
+      ? resolveCieExamInfo({
+          explicitCieNumber: explicitCieNumber ?? customBlueprint?.cieNumber ?? blueprint?.cieNumber,
+          selectedModules: eligibleModuleNumbers,
+          analyzedModules: confirmedSyllabus?.modules,
+          rawPastedSyllabus: confirmedSyllabus?.rawPastedSyllabus || subject.rawPastedSyllabus,
+          orPairs,
+          blueprintName: blueprint.name,
+        })
+      : null;
+
+  const categoryTag =
+    resolvedCategory === 'SEE_MAIN'
+      ? 'SEEMAIN'
+      : resolvedCategory === 'SEE_MODEL'
+      ? 'SEEMODEL'
+      : cieInfo
+      ? cieInfo.codeTag
+      : 'CIE';
   const setSuffix = paperSet ? `-${paperSet.replace(/\s+/g, '').toUpperCase()}` : '';
   const paperCode = `QP-SJBIT-${subject.code}-${categoryTag}${setSuffix}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+  const resolvedTitle =
+    bType === 'CIE' && cieInfo
+      ? `${subject.name} - ${cieInfo.displayLabel} (${cieInfo.moduleRangeLabel})${paperSet ? ` (${paperSet})` : ''}`
+      : `${subject.name} - ${blueprint.name}${paperSet ? ` (${paperSet})` : ''}`;
+
   const generatedPaper: GeneratedQuestionPaper = {
     id: `paper-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
     batchId: batchId || undefined,
     paperSet: paperSet || undefined,
     paperCode,
-    title: `${subject.name} - ${blueprint.name}${paperSet ? ` (${paperSet})` : ''}`,
+    title: resolvedTitle,
     subjectId: subject.id,
     subjectCode: subject.code,
     subjectName: subject.name,
     examType: bType,
     paperCategory: resolvedCategory,
+    cieNumber: cieInfo?.cieNumber,
+    cieLabel: cieInfo?.displayLabel,
+    moduleRangeLabel: cieInfo?.moduleRangeLabel,
     academicYear: academicYear || blueprint.academicYear || subject.academicYear || '2026-2027',
     semester: subject.semester,
     durationMinutes: blueprint.durationMinutes || 180,
@@ -6469,6 +6533,9 @@ async function generatePaperCore(options: any): Promise<GeneratedQuestionPaper> 
       ...blueprint,
       selectedModules: eligibleModuleNumbers,
       paperCategory: resolvedCategory,
+      cieNumber: cieInfo?.cieNumber,
+      cieLabel: cieInfo?.displayLabel,
+      moduleRangeLabel: cieInfo?.moduleRangeLabel,
     },
   };
 
@@ -6955,7 +7022,7 @@ function resolvedPaperLabel(paper: GeneratedQuestionPaper): string {
   const cat = resolvePaperCategory(paper);
   if (cat === 'SEE_MAIN') return 'SEE Main (Confidential)';
   if (cat === 'SEE_MODEL') return 'SEE Model';
-  return 'CIE';
+  return paper.cieLabel || (paper.cieNumber === 2 ? '2nd CIE' : '1st CIE');
 }
 
 // Multi-Set Question Paper Generation (ADMIN: CIE, SEE_MODEL, SEE_MAIN | HOD: CIE only; supports 1-10 papers in 1 click)

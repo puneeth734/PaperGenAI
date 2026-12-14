@@ -274,6 +274,13 @@ export interface SyllabusAnalysisResult {
   courseOutcomes?: CourseOutcome[];
   recommendation: string;
   canProceedToBlueprint: boolean;
+  suggestedCie?: {
+    cieNumber: 1 | 2;
+    shortLabel: 'CIE-1' | 'CIE-2';
+    displayLabel: '1st CIE' | '2nd CIE';
+    moduleRangeLabel: string;
+    reason: string;
+  };
 }
 
 export interface BlueprintSubQuestionConfig {
@@ -337,6 +344,9 @@ export interface ExamBlueprint {
   rawBlueprintText?: string;
   blueprintPdfUrl?: string;
   blueprintPdfName?: string;
+  cieNumber?: 1 | 2;
+  cieLabel?: '1st CIE' | '2nd CIE';
+  moduleRangeLabel?: string;
   createdAt?: string;
   updatedAt?: string;
 }
@@ -398,6 +408,9 @@ export interface GeneratedQuestionPaper {
   subjectName: string;
   examType: ExamType;
   paperCategory?: PaperCategory;
+  cieNumber?: 1 | 2;
+  cieLabel?: '1st CIE' | '2nd CIE';
+  moduleRangeLabel?: string;
   academicYear: string;
   semester: number;
   durationMinutes: number;

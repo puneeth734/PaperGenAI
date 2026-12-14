@@ -58,6 +58,7 @@ import {
   Layers,
 } from 'lucide-react';
 import { HorizontalScrollNav } from '../common/HorizontalScrollNav.tsx';
+import { getPaperCieInfo } from '../../utils/cieUtils.ts';
 import { PdfPreviewModal } from '../common/PdfPreviewModal.tsx';
 import { OfficialPaperPrintView } from '../faculty/OfficialPaperPrintView.tsx';
 import { GeneratePaperWorkflow } from '../faculty/GeneratePaperWorkflow.tsx';
@@ -3113,6 +3114,7 @@ export const AdminDashboard: React.FC<Props> = ({ currentUser }) => {
                 {paperHistory.map((paper) => {
                   const status = paper.workflowStatus || 'DRAFT';
                   const category = paper.paperCategory || (paper.examType === 'CIE' ? 'CIE' : paper.isConfidential ? 'SEE_MAIN' : 'SEE_MODEL');
+                  const cieMeta = category === 'CIE' ? getPaperCieInfo(paper) : null;
                   const hasPasscode = Boolean(paper.passcodeConfigured);
                   const isEditorOpen = openPasscodeEditorId === paper.id;
 
@@ -3134,7 +3136,11 @@ export const AdminDashboard: React.FC<Props> = ({ currentUser }) => {
                                   : 'bg-indigo-50 text-indigo-700 border-indigo-200'
                               }`}
                             >
-                              {category === 'SEE_MAIN' ? 'SEE MAIN · CONFIDENTIAL' : category === 'CIE' ? 'CIE · INTERNAL' : 'SEE MODEL'}
+                              {category === 'SEE_MAIN'
+                                ? 'SEE MAIN · CONFIDENTIAL'
+                                : category === 'CIE'
+                                ? `${cieMeta?.displayLabel?.toUpperCase() || 'CIE'} · INTERNAL`
+                                : 'SEE MODEL'}
                             </span>
                             {paper.paperSet && (
                               <span className="font-mono font-bold text-purple-700 bg-purple-50 px-2 py-0.5 rounded border border-purple-200">
@@ -3155,7 +3161,7 @@ export const AdminDashboard: React.FC<Props> = ({ currentUser }) => {
                             </span>
                           </div>
                           <div className="text-[11px] font-mono text-slate-500">
-                            {paper.paperCode} · {paper.examType} ({paper.maximumMarks}M) · Author: {paper.generatedByName} · Saved: {paper.savedToCollectionAt || paper.generatedAt}
+                            {paper.paperCode} · {cieMeta ? `${cieMeta.displayLabel} (${cieMeta.moduleRangeLabel})` : paper.examType} ({paper.maximumMarks}M) · Author: {paper.generatedByName} · Saved: {paper.savedToCollectionAt || paper.generatedAt}
                           </div>
                         </div>
 

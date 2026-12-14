@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { generateMarkingScheme } from '../../utils/schemeUtils.ts';
 import { computePaperDifficultyAnalysis } from '../../utils/difficultyUtils.ts';
+import { getPaperCieInfo } from '../../utils/cieUtils.ts';
 import { HorizontalScrollNav } from '../common/HorizontalScrollNav.tsx';
 import { PaperDifficultyAnalysisCard } from '../common/PaperDifficultyAnalysisCard.tsx';
 import {
@@ -83,6 +84,7 @@ export const OfficialPaperPrintView: React.FC<Props> = ({
   }, [initialMode]);
 
   const isSeeMain = paper.paperCategory === 'SEE_MAIN';
+  const paperCieInfo = paper.examType === 'CIE' ? getPaperCieInfo(paper) : null;
   const isSeeModel = paper.paperCategory === 'SEE_MODEL';
   const isSavedInCollection = Boolean(paper.savedToCollection);
   const isPdfCollectionView = collectionMode || isSavedInCollection;
@@ -320,8 +322,9 @@ export const OfficialPaperPrintView: React.FC<Props> = ({
     content += `DEPARTMENT OF MASTER OF COMPUTER APPLICATIONS (MCA)\n`;
     content += `SCHEME OF VALUATION & MODEL SOLUTIONS\n`;
     content += `================================================================================\n\n`;
+    const targetCie = targetPaper.examType === 'CIE' ? getPaperCieInfo(targetPaper) : null;
     content += `Course: ${targetPaper.subjectCode} - ${targetPaper.subjectName}\n`;
-    content += `Examination: ${targetPaper.examType === 'CIE' ? 'Continuous Internal Evaluation (CIE)' : targetPaper.paperCategory === 'SEE_MAIN' ? 'Semester End Examination (SEE Main - Confidential)' : 'Semester End Examination (SEE Model)'}${targetPaper.paperSet ? ` · ${targetPaper.paperSet}` : ''}\n`;
+    content += `Examination: ${targetPaper.examType === 'CIE' ? `Continuous Internal Evaluation (${targetCie?.displayLabel || 'CIE'}${targetCie?.moduleRangeLabel ? ` · ${targetCie.moduleRangeLabel}` : ''})` : targetPaper.paperCategory === 'SEE_MAIN' ? 'Semester End Examination (SEE Main - Confidential)' : 'Semester End Examination (SEE Model)'}${targetPaper.paperSet ? ` · ${targetPaper.paperSet}` : ''}\n`;
     content += `Academic Year: ${targetPaper.academicYear} | Semester: ${targetPaper.semester}\n`;
     content += `Max Marks: ${targetPaper.maximumMarks} Marks | Duration: ${targetPaper.durationMinutes} Minutes\n`;
     content += `Paper Setter / Authority: ${targetPaper.generatedByName || 'Department Authority'}\n\n`;
@@ -847,12 +850,15 @@ export const OfficialPaperPrintView: React.FC<Props> = ({
             <div className="pt-1">
               <h3 className="text-sm font-bold uppercase tracking-wide underline decoration-1 underline-offset-4 text-slate-950 font-sans break-words">
                 {paper.examType === 'CIE'
-                  ? 'CONTINUOUS INTERNAL EVALUATION (CIE) EXAMINATION'
+                  ? paperCieInfo?.officialTitle || 'CONTINUOUS INTERNAL EVALUATION (CIE) EXAMINATION'
                   : 'SEMESTER END EXAMINATION (SEE)'}
                 {paper.paperSet ? ` — ${paper.paperSet.toUpperCase()}` : ''}
               </h3>
               <p className="text-xs font-sans text-slate-600 mt-0.5 break-words">
                 Academic Year: <strong>{paper.academicYear}</strong> · Semester: <strong>{paper.semester}</strong>
+                {paper.examType === 'CIE' && paperCieInfo ? (
+                  <> · Exam: <strong className="font-mono">{paperCieInfo.displayLabel} ({paperCieInfo.moduleRangeLabel})</strong></>
+                ) : null}
                 {paper.paperSet ? (
                   <> · Question Set: <strong className="font-mono">{paper.paperSet}</strong></>
                 ) : null}
@@ -895,7 +901,9 @@ export const OfficialPaperPrintView: React.FC<Props> = ({
               </div>
               <div className="p-2">
                 <span className="font-semibold text-slate-700">Exam Type:</span>{' '}
-                <strong className="font-mono">{paper.examType}</strong>
+                <strong className="font-mono">
+                  {paper.examType === 'CIE' && paperCieInfo ? paperCieInfo.displayLabel : paper.examType}
+                </strong>
               </div>
               <div className="p-2">
                 <span className="font-semibold text-slate-700">Paper Code:</span>{' '}
@@ -1124,8 +1132,13 @@ export const OfficialPaperPrintView: React.FC<Props> = ({
                 SCHEME OF VALUATION & MODEL SOLUTIONS
               </h3>
               <p className="text-xs text-slate-600">
-                Examination: <strong>{paper.examType}</strong> ({paper.maximumMarks} Marks) · Academic Year:{' '}
-                <strong>{paper.academicYear}</strong>
+                Examination:{' '}
+                <strong>
+                  {paper.examType === 'CIE' && paperCieInfo
+                    ? `${paperCieInfo.displayLabel} (${paperCieInfo.moduleRangeLabel})`
+                    : paper.examType}
+                </strong>{' '}
+                ({paper.maximumMarks} Marks) · Academic Year: <strong>{paper.academicYear}</strong>
               </p>
             </div>
           </div>

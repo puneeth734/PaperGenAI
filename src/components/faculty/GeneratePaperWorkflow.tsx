@@ -54,6 +54,7 @@ import {
 } from 'lucide-react';
 import { OfficialPaperPrintView } from './OfficialPaperPrintView.tsx';
 import { generateMarkingScheme } from '../../utils/schemeUtils.ts';
+import { resolveCieExamInfo, getPaperCieInfo } from '../../utils/cieUtils.ts';
 import { HorizontalScrollNav } from '../common/HorizontalScrollNav.tsx';
 import { InstitutionalPaperBanner } from '../common/InstitutionalPaperBanner.tsx';
 import { PdfPreviewModal } from '../common/PdfPreviewModal.tsx';
@@ -109,10 +110,11 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
   );
   const [manualExamType, setManualExamType] = useState<'CIE' | 'SEE'>(isAdmin ? 'SEE' : 'CIE');
   const [paperCategory, setPaperCategory] = useState<PaperCategory>(isAdmin ? 'SEE_MAIN' : 'CIE');
+  const [cieNumberOverride, setCieNumberOverride] = useState<1 | 2 | null>(null);
   const [manualBlueprintName, setManualBlueprintName] = useState<string>(
     isAdmin
       ? 'SJBIT SEE Main Examination Paper (100 Marks · Confidential)'
-      : 'SJBIT CIE Examination Pattern (50 Marks)'
+      : 'SJBIT 1st CIE Examination Pattern (50 Marks)'
   );
   const [manualMaxMarks, setManualMaxMarks] = useState<number>(isAdmin ? 100 : 50);
   const [manualDuration, setManualDuration] = useState<number>(isAdmin ? 180 : 90);
@@ -219,7 +221,8 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
   const buildPatternSlots = (
     type: 'CIE' | 'SEE',
     selectedModNumbers?: number[],
-    subj?: Subject
+    subj?: Subject,
+    analyzedModsOverride?: AnalyzedModule[]
   ): BlueprintQuestionSlot[] => {
     const officialMods = getOfficialModules(subj);
     const officialNums = officialMods.map((m) => m.moduleNumber);
@@ -232,22 +235,74 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
 
     const slots: BlueprintQuestionSlot[] = [];
     if (type === 'CIE') {
-      mods.forEach((modNum, idx) => {
+      const refAnalyzed = analyzedModsOverride || analysisResult?.modules || [];
+      const mod3Partial = Boolean(refAnalyzed.find((m) => m.moduleNumber === 3)?.isPartial);
+
+      // Compute balanced 50-Mark distribution for CIE regardless of 2 or 3 modules selected
+      const pushPair = (
+        idx: number,
+        modNum: number,
+        subMarks: number[]
+      ) => {
         const qPrime = idx * 2 + 1;
         const qAlt = idx * 2 + 2;
         const co = `CO${Math.min(4, modNum)}`;
         const groupName = `Group-${idx + 1}`;
-        // Primary: 10 + 10 + 5 = 25 Marks per selected module
-        slots.push(
-          { id: `cie-${qPrime}a`, questionNumber: `${qPrime}.a`, marks: 10, moduleId: modNum, courseOutcome: co, bloomsLevel: 'L2 - Understand', questionType: 'Descriptive', isOrAlternative: false },
-          { id: `cie-${qPrime}b`, questionNumber: `${qPrime}.b`, marks: 10, moduleId: modNum, courseOutcome: co, bloomsLevel: 'L3 - Apply', questionType: 'Analytical', isOrAlternative: false },
-          { id: `cie-${qPrime}c`, questionNumber: `${qPrime}.c`, marks: 5, moduleId: modNum, courseOutcome: co, bloomsLevel: 'L2 - Understand', questionType: 'Descriptive', isOrAlternative: false },
-          // Alternative (OR): 10 + 10 + 5 = 25 Marks per selected module
-          { id: `cie-${qAlt}a`, questionNumber: `${qAlt}.a`, marks: 10, moduleId: modNum, courseOutcome: co, bloomsLevel: 'L3 - Apply', questionType: 'Algorithmic', isOrAlternative: true, orGroup: groupName },
-          { id: `cie-${qAlt}b`, questionNumber: `${qAlt}.b`, marks: 10, moduleId: modNum, courseOutcome: co, bloomsLevel: 'L4 - Analyze', questionType: 'Analytical', isOrAlternative: true, orGroup: groupName },
-          { id: `cie-${qAlt}c`, questionNumber: `${qAlt}.c`, marks: 5, moduleId: modNum, courseOutcome: co, bloomsLevel: 'L2 - Understand', questionType: 'Descriptive', isOrAlternative: true, orGroup: groupName }
-        );
-      });
+        const labels = ['a', 'b', 'c'];
+        subMarks.forEach((m, sIdx) => {
+          const lbl = labels[sIdx] || String.fromCharCode(97 + sIdx);
+          slots.push({
+            id: `cie-${qPrime}${lbl}`,
+            questionNumber: `${qPrime}.${lbl}`,
+            marks: m,
+            moduleId: modNum,
+            courseOutcome: co,
+            bloomsLevel: m >= 10 && sIdx === 1 ? 'L3 - Apply' : 'L2 - Understand',
+            questionType: m >= 10 && sIdx === 1 ? 'Analytical' : 'Descriptive',
+            isOrAlternative: false,
+          });
+        });
+        subMarks.forEach((m, sIdx) => {
+          const lbl = labels[sIdx] || String.fromCharCode(97 + sIdx);
+          slots.push({
+            id: `cie-${qAlt}${lbl}`,
+            questionNumber: `${qAlt}.${lbl}`,
+            marks: m,
+            moduleId: modNum,
+            courseOutcome: co,
+            bloomsLevel: m >= 10 && sIdx === 1 ? 'L4 - Analyze' : m >= 10 ? 'L3 - Apply' : 'L2 - Understand',
+            questionType: m >= 10 && sIdx === 0 ? 'Algorithmic' : m >= 10 ? 'Analytical' : 'Descriptive',
+            isOrAlternative: true,
+            orGroup: groupName,
+          });
+        });
+      };
+
+      if (mods.length === 3) {
+        // 3 modules in CIE (e.g. Modules 3-5 / 3.5-5 for 2nd CIE, or Modules 1-2.5 for 1st CIE) => Keep 50 Marks total
+        let distributions: number[][];
+        if (mods[0] >= 3 && mod3Partial) {
+          // 3.5 to 5: half Module 3 (10M) + full Module 4 (20M) + full Module 5 (20M)
+          distributions = [[5, 5], [10, 10], [10, 10]];
+        } else if (mods[0] === 1 && mods[2] === 3) {
+          // 1 to 2.5: full Module 1 (20M) + full Module 2 (20M) + half Module 3 (10M)
+          distributions = [[10, 10], [10, 10], [5, 5]];
+        } else {
+          // Standard 3 modules (e.g. 3, 4, 5): 20 + 15 + 15 = 50 Marks
+          distributions = [[10, 10], [10, 5], [10, 5]];
+        }
+        mods.forEach((modNum, idx) => pushPair(idx, modNum, distributions[idx] || [10, 5]));
+        return slots;
+      }
+
+      if (mods.length >= 4) {
+        const distributions = mods.length === 4 ? [[10, 5], [10, 5], [5, 5], [5, 5]] : [[10], [10], [10], [10], [10]];
+        mods.forEach((modNum, idx) => pushPair(idx, modNum, distributions[idx] || [10]));
+        return slots;
+      }
+
+      // 1 or 2 modules: 25 Marks (10 + 10 + 5) per module (50 Marks total for 2 modules)
+      mods.forEach((modNum, idx) => pushPair(idx, modNum, [10, 10, 5]));
       return slots;
     }
 
@@ -495,13 +550,19 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
 
     setPaperCategory(safeCat);
     setManualExamType(examType);
+    setCieNumberOverride(null);
     setSelectedBlueprintModules(defaultMods);
 
     const newSlots = buildPatternSlots(examType, defaultMods, selectedSubject);
     const computedMax = newSlots.filter((s) => !s.isOrAlternative).reduce((sum, s) => sum + s.marks, 0);
 
     if (safeCat === 'CIE') {
-      setManualBlueprintName(`SJBIT CIE Examination Pattern (${computedMax || 50} Marks)`);
+      const cieInfo = resolveCieExamInfo({
+        selectedModules: defaultMods,
+        analyzedModules: analysisResult?.modules,
+        rawPastedSyllabus: pastedSyllabus,
+      });
+      setManualBlueprintName(`SJBIT ${cieInfo.displayLabel} Examination Pattern (${computedMax || 50} Marks)`);
       setManualMaxMarks(computedMax || 50);
       setManualDuration(90);
     } else if (safeCat === 'SEE_MAIN') {
@@ -530,25 +591,44 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
 
     const sorted = Array.from(new Set(nextSelected)).sort((a, b) => a - b);
     setBlueprintSyncNotice(null);
+    setCieNumberOverride(null);
     setSelectedBlueprintModules(sorted);
     const rebuilt = buildPatternSlots(manualExamType, sorted, selectedSubject);
     const computedMax = rebuilt.filter((s) => !s.isOrAlternative).reduce((sum, s) => sum + s.marks, 0);
     setManualSlots(rebuilt);
     setManualMaxMarks(computedMax);
     setRawBlueprintText(formatSlotsToText(rebuilt));
+    if (manualExamType === 'CIE') {
+      const cieInfo = resolveCieExamInfo({
+        selectedModules: sorted,
+        analyzedModules: analysisResult?.modules,
+        rawPastedSyllabus: pastedSyllabus,
+      });
+      setManualBlueprintName(`SJBIT ${cieInfo.displayLabel} Examination Pattern (${computedMax || 50} Marks)`);
+    }
   };
 
-  const handleApplyModulePreset = (mods: number[]) => {
+  const handleApplyModulePreset = (mods: number[], explicitCie?: 1 | 2) => {
     const officialNums = getOfficialModules(selectedSubject).map((m) => m.moduleNumber);
     const validMods = mods.filter((n) => officialNums.includes(n));
     const sorted = Array.from(new Set(validMods.length > 0 ? validMods : officialNums)).sort((a, b) => a - b);
     setBlueprintSyncNotice(null);
+    setCieNumberOverride(explicitCie ?? null);
     setSelectedBlueprintModules(sorted);
     const rebuilt = buildPatternSlots(manualExamType, sorted, selectedSubject);
     const computedMax = rebuilt.filter((s) => !s.isOrAlternative).reduce((sum, s) => sum + s.marks, 0);
     setManualSlots(rebuilt);
     setManualMaxMarks(computedMax);
     setRawBlueprintText(formatSlotsToText(rebuilt));
+    if (manualExamType === 'CIE') {
+      const cieInfo = resolveCieExamInfo({
+        explicitCieNumber: explicitCie ?? null,
+        selectedModules: sorted,
+        analyzedModules: analysisResult?.modules,
+        rawPastedSyllabus: pastedSyllabus,
+      });
+      setManualBlueprintName(`SJBIT ${cieInfo.displayLabel} Examination Pattern (${computedMax || 50} Marks)`);
+    }
   };
 
   useEffect(() => {
@@ -816,8 +896,33 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
       if (!res.ok) {
         setSyllabusError(data.error || 'Failed to analyze syllabus');
       } else {
-        // Syllabus analysis tracks academic coverage only — never restricts blueprint module selection
         setAnalysisResult(data);
+        // Automatically sync CIE blueprint modules & CIE-1 / CIE-2 classification when syllabus portion is analyzed
+        if (manualExamType === 'CIE' && Array.isArray(data.modules) && data.modules.length > 0) {
+          const officialNums = getOfficialModules(selectedSubject).map((m) => m.moduleNumber);
+          const analyzedNums: number[] = Array.from(
+            new Set<number>(
+              (data.modules as AnalyzedModule[])
+                .map((m) => Number(m.moduleNumber))
+                .filter((n) => officialNums.includes(n))
+            )
+          ).sort((a, b) => a - b);
+          if (analyzedNums.length > 0) {
+            setCieNumberOverride(null);
+            setSelectedBlueprintModules(analyzedNums);
+            const nextSlots = buildPatternSlots('CIE', analyzedNums, selectedSubject, data.modules);
+            const computedMax = nextSlots.filter((s) => !s.isOrAlternative).reduce((sum, s) => sum + s.marks, 0);
+            setManualSlots(nextSlots);
+            setManualMaxMarks(computedMax || 50);
+            setRawBlueprintText(formatSlotsToText(nextSlots));
+            const cieInfo = resolveCieExamInfo({
+              analyzedModules: data.modules,
+              selectedModules: analyzedNums,
+              rawPastedSyllabus: pastedSyllabus,
+            });
+            setManualBlueprintName(`SJBIT ${cieInfo.displayLabel} Examination Pattern (${computedMax || 50} Marks)`);
+          }
+        }
       }
     } catch (err: any) {
       setSyllabusError(err.message || 'Network error while analyzing syllabus');
@@ -844,6 +949,14 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
     setCurrentStep(3);
   };
 
+  const detectedCieInfo = resolveCieExamInfo({
+    explicitCieNumber: cieNumberOverride,
+    selectedModules: selectedBlueprintModules,
+    analyzedModules: analysisResult?.modules,
+    rawPastedSyllabus: pastedSyllabus || analysisResult?.rawPastedSyllabus,
+    blueprintName: manualBlueprintName,
+  });
+
   // Step 3 Handler: Generate Question Paper (Single or Multi-Set 1-10 Papers)
   const buildGenerationPayload = () => {
     const effectiveCategory: PaperCategory = isAdmin ? paperCategory : 'CIE';
@@ -851,11 +964,24 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
       selectedBlueprintModules.length > 0
         ? selectedBlueprintModules
         : Array.from(new Set(manualSlots.map((s) => s.moduleId))).sort((a, b) => a - b);
+    const cieMeta =
+      effectiveCategory === 'CIE'
+        ? resolveCieExamInfo({
+            explicitCieNumber: cieNumberOverride,
+            selectedModules: blueprintModules,
+            analyzedModules: analysisResult?.modules,
+            rawPastedSyllabus: pastedSyllabus || analysisResult?.rawPastedSyllabus,
+            blueprintName: manualBlueprintName,
+          })
+        : null;
     return {
       subjectId: selectedSubjectId,
       blueprintId: selectedBlueprintId,
       paperCategory: effectiveCategory,
       examType: effectiveCategory === 'CIE' ? 'CIE' : 'SEE',
+      cieNumber: cieMeta?.cieNumber,
+      cieLabel: cieMeta?.displayLabel,
+      moduleRangeLabel: cieMeta?.moduleRangeLabel,
       selectedModules: blueprintModules,
       confirmedSyllabus: analysisResult,
       customBlueprint: {
@@ -863,6 +989,9 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
         id: selectedBlueprintId || `bp-manual-${Date.now()}`,
         type: effectiveCategory === 'CIE' ? 'CIE' : 'SEE',
         paperCategory: effectiveCategory,
+        cieNumber: cieMeta?.cieNumber,
+        cieLabel: cieMeta?.displayLabel,
+        moduleRangeLabel: cieMeta?.moduleRangeLabel,
         name: manualBlueprintName,
         maximumMarks: manualMaxMarks,
         durationMinutes: manualDuration,
@@ -1566,6 +1695,17 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 text-xs">
+                  {analysisResult.suggestedCie && (
+                    <div
+                      className={`px-3 py-1 rounded-md font-mono font-bold border ${
+                        analysisResult.suggestedCie.cieNumber === 2
+                          ? 'bg-purple-50 text-purple-800 border-purple-200'
+                          : 'bg-sky-50 text-sky-800 border-sky-200'
+                      }`}
+                    >
+                      {analysisResult.suggestedCie.displayLabel} ({analysisResult.suggestedCie.moduleRangeLabel})
+                    </div>
+                  )}
                   <div className="px-3 py-1 bg-slate-100 rounded-md font-mono text-slate-700">
                     <strong>{analysisResult.modules.length}</strong> Modules Classified
                   </div>
@@ -1817,22 +1957,87 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
                   </button>
                   <button
                     type="button"
-                    onClick={() => handleApplyModulePreset([1, 2])}
+                    onClick={() => handleApplyModulePreset([1, 2], 1)}
                     className="px-2.5 py-1 bg-white hover:bg-indigo-100 text-indigo-800 border border-indigo-200 rounded font-semibold text-[11px] cursor-pointer"
                   >
-                    Modules 1–2
+                    Modules 1–2 (1st CIE)
                   </button>
+                  {getOfficialModules(selectedSubject).some((m) => m.moduleNumber === 3) && (
+                    <button
+                      type="button"
+                      onClick={() => handleApplyModulePreset([1, 2, 3], 1)}
+                      className="px-2.5 py-1 bg-white hover:bg-indigo-100 text-indigo-800 border border-indigo-200 rounded font-semibold text-[11px] cursor-pointer"
+                    >
+                      Modules 1–2.5 (1st CIE)
+                    </button>
+                  )}
                   {getOfficialModules(selectedSubject).some((m) => m.moduleNumber >= 3) && (
                     <button
                       type="button"
-                      onClick={() => handleApplyModulePreset(getOfficialModules(selectedSubject).filter((m) => m.moduleNumber >= 3).map((m) => m.moduleNumber))}
+                      onClick={() =>
+                        handleApplyModulePreset(
+                          getOfficialModules(selectedSubject)
+                            .filter((m) => m.moduleNumber >= 3)
+                            .map((m) => m.moduleNumber),
+                          2
+                        )
+                      }
                       className="px-2.5 py-1 bg-white hover:bg-indigo-100 text-indigo-800 border border-indigo-200 rounded font-semibold text-[11px] cursor-pointer"
                     >
-                      Modules 3–{getOfficialModules(selectedSubject)[getOfficialModules(selectedSubject).length - 1]?.moduleNumber || 5}
+                      Modules 3 / 3.5–{getOfficialModules(selectedSubject)[getOfficialModules(selectedSubject).length - 1]?.moduleNumber || 5} (2nd CIE)
                     </button>
                   )}
                 </div>
               </div>
+
+              {/* Automatic 1st CIE / 2nd CIE Classification Banner & Selector */}
+              {(manualExamType === 'CIE' || paperCategory === 'CIE') && (
+                <div className="p-3 bg-white border border-indigo-200 rounded-md flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`px-2 py-0.5 rounded font-mono font-bold text-[11px] border ${
+                          detectedCieInfo.cieNumber === 2
+                            ? 'bg-purple-100 text-purple-900 border-purple-300'
+                            : 'bg-sky-100 text-sky-900 border-sky-300'
+                        }`}
+                      >
+                        {detectedCieInfo.displayLabel} ({detectedCieInfo.shortLabel})
+                      </span>
+                      <span className="font-semibold text-slate-900 text-xs">
+                        {detectedCieInfo.moduleRangeLabel}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-600 mt-1">
+                      {detectedCieInfo.reason} This exam label will appear on the generated paper header &amp; PDF.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setCieNumberOverride(1)}
+                      className={`px-2.5 py-1 rounded text-[11px] font-bold border cursor-pointer transition-colors ${
+                        detectedCieInfo.cieNumber === 1
+                          ? 'bg-sky-600 text-white border-sky-600'
+                          : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-slate-100'
+                      }`}
+                    >
+                      1st CIE (CIE-1)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setCieNumberOverride(2)}
+                      className={`px-2.5 py-1 rounded text-[11px] font-bold border cursor-pointer transition-colors ${
+                        detectedCieInfo.cieNumber === 2
+                          ? 'bg-purple-600 text-white border-purple-600'
+                          : 'bg-slate-50 text-slate-700 border-slate-300 hover:bg-slate-100'
+                      }`}
+                    >
+                      2nd CIE (CIE-2)
+                    </button>
+                  </div>
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2">
                 {getOfficialModules(selectedSubject).map((mod) => {
@@ -2706,13 +2911,13 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
                               ? 'SEE Main'
                               : paperCategory === 'SEE_MODEL'
                               ? 'SEE Model'
-                              : 'CIE'
+                              : detectedCieInfo.displayLabel
                           } Paper Sets`
                         : paperCategory === 'SEE_MAIN'
                         ? 'Generate Confidential SEE Main Paper'
                         : paperCategory === 'SEE_MODEL'
                         ? 'Generate SEE Model Paper'
-                        : 'Generate CIE Question Paper'}
+                        : `Generate ${detectedCieInfo.displayLabel} Question Paper`}
                     </span>
                   </>
                 )}
@@ -2964,6 +3169,11 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
             durationMinutes={generatedPaper.durationMinutes}
             maximumMarks={generatedPaper.maximumMarks}
             paperCode={generatedPaper.paperCode}
+            subtitle={
+              generatedPaper.examType === 'CIE'
+                ? `${getPaperCieInfo(generatedPaper).officialTitle}${generatedPaper.paperSet ? ` — ${generatedPaper.paperSet.toUpperCase()}` : ''}`
+                : undefined
+            }
           />
 
           {/* Question Paper Review and In-Place Swapping */}

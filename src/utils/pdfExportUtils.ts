@@ -6,6 +6,7 @@
 import { jsPDF } from 'jspdf';
 import { GeneratedQuestionPaper } from '../types/index.ts';
 import { generateMarkingScheme } from './schemeUtils.ts';
+import { getPaperCieInfo } from './cieUtils.ts';
 
 function sanitizePdfText(input?: string | number | null): string {
   if (input === undefined || input === null) return '';
@@ -96,9 +97,12 @@ function renderQuestionPaperSection(doc: jsPDF, paper: GeneratedQuestionPaper) {
   const contentWidth = pageWidth - marginX * 2;
   const bottomLimit = pageHeight - 18;
 
+  const cieInfo = paper.examType === 'CIE' ? getPaperCieInfo(paper) : null;
   const examHeading =
     paper.examType === 'CIE'
-      ? 'CONTINUOUS INTERNAL EVALUATION (CIE) EXAMINATION'
+      ? `${cieInfo?.officialTitle || 'CONTINUOUS INTERNAL EVALUATION (CIE) EXAMINATION'}${
+          paper.paperSet ? ` - ${paper.paperSet.toUpperCase()}` : ''
+        }`
       : `SEMESTER END EXAMINATION (SEE)${paper.paperSet ? ` - ${paper.paperSet.toUpperCase()}` : ''}`;
 
   let y = addPageHeader(doc, examHeading, paper);
@@ -137,9 +141,10 @@ function renderQuestionPaperSection(doc: jsPDF, paper: GeneratedQuestionPaper) {
   doc.text(sanitizePdfText(`Course Code: ${paper.subjectCode}`), marginX + contentWidth * 0.62 + 2.5, y + 4.8);
 
   doc.setFont('helvetica', 'normal');
+  const examDisplay = cieInfo ? `${cieInfo.displayLabel} (${cieInfo.moduleRangeLabel})` : paper.examType;
   doc.text(
     sanitizePdfText(
-      `Duration: ${paper.durationMinutes} Minutes   |   Max Marks: ${paper.maximumMarks} Marks   |   Exam: ${paper.examType}   |   Paper Code: ${paper.paperCode}`
+      `Duration: ${paper.durationMinutes} Minutes  |  Max Marks: ${paper.maximumMarks}  |  Exam: ${examDisplay}  |  Code: ${paper.paperCode}`
     ),
     marginX + 2.5,
     y + 11.8
@@ -331,9 +336,13 @@ function renderSchemeAndSolutionsSection(doc: jsPDF, paper: GeneratedQuestionPap
     y + 4.8
   );
   doc.setFont('helvetica', 'normal');
+  const schemeExamInfo = paper.examType === 'CIE' ? getPaperCieInfo(paper) : null;
+  const schemeExamLabel = schemeExamInfo
+    ? `${schemeExamInfo.displayLabel} (${schemeExamInfo.moduleRangeLabel})`
+    : paper.examType;
   doc.text(
     sanitizePdfText(
-      `Exam: ${paper.examType} | Max Marks: ${paper.maximumMarks} | Duration: ${paper.durationMinutes} Mins | Paper Code: ${paper.paperCode}`
+      `Exam: ${schemeExamLabel} | Max Marks: ${paper.maximumMarks} | Duration: ${paper.durationMinutes} Mins | Paper Code: ${paper.paperCode}`
     ),
     marginX + 2.5,
     y + 10.2
