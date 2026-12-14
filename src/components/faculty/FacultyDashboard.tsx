@@ -36,6 +36,8 @@ import {
   Scale,
   MessageSquare,
   RefreshCw,
+  Upload,
+  Sparkles,
 } from 'lucide-react';
 import { HorizontalScrollNav } from '../common/HorizontalScrollNav.tsx';
 import { PdfPreviewModal } from '../common/PdfPreviewModal.tsx';
@@ -81,6 +83,31 @@ export const FacultyDashboard: React.FC<Props> = ({ currentUser }) => {
   const [addError, setAddError] = useState('');
   const [addSuccess, setAddSuccess] = useState('');
   const [toastMsg, setToastMsg] = useState('');
+
+  // Question Bank PDF Upload & Extraction Modal State
+  const [showPdfImportModal, setShowPdfImportModal] = useState(false);
+  const [pdfImportSubjId, setPdfImportSubjId] = useState('');
+  const [pdfImportDefaultModule, setPdfImportDefaultModule] = useState('1');
+  const [pdfImportFileName, setPdfImportFileName] = useState('');
+  const [pdfImportBase64, setPdfImportBase64] = useState('');
+  const [pdfImportRawText, setPdfImportRawText] = useState('');
+  const [isExtractingPdf, setIsExtractingPdf] = useState(false);
+  const [isImportingPdf, setIsImportingPdf] = useState(false);
+  const [pdfImportError, setPdfImportError] = useState('');
+  const [pdfExtractMethod, setPdfExtractMethod] = useState('');
+  const [extractedPdfCandidates, setExtractedPdfCandidates] = useState<
+    Array<{
+      selected: boolean;
+      moduleId: number;
+      topic: string;
+      questionText: string;
+      marks: number;
+      bloomsLevel: BloomsLevel;
+      courseOutcome: string;
+      difficulty: Difficulty;
+      solution: string;
+    }>
+  >([]);
 
   // Custom CO Definition Editor
   const [showCOEditor, setShowCOEditor] = useState(false);
@@ -199,6 +226,143 @@ export const FacultyDashboard: React.FC<Props> = ({ currentUser }) => {
     setAddError('');
     setAddSuccess('');
     setShowAddModal(true);
+  };
+
+  const handleOpenPdfImportModal = () => {
+    const defaultSubj = qSubjectFilter || (assignedSubjects.length > 0 ? assignedSubjects[0].id : '');
+    setPdfImportSubjId(defaultSubj);
+    setPdfImportDefaultModule(qModuleFilter || '1');
+    setPdfImportFileName('');
+    setPdfImportBase64('');
+    setPdfImportRawText('');
+    setPdfImportError('');
+    setPdfExtractMethod('');
+    setExtractedPdfCandidates([]);
+    setShowPdfImportModal(true);
+  };
+
+  const handlePdfFileSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setPdfImportFileName(file.name);
+    setPdfImportError('');
+    setExtractedPdfCandidates([]);
+
+    if (file.type === 'text/plain' || file.name.toLowerCase().endsWith('.txt')) {
+      const reader = new FileReader();
+      reader.onload = () => {
+        setPdfImportBase64('');
+        setPdfImportRawText(typeof reader.result === 'string' ? reader.result : '');
+      };
+      reader.readAsText(file);
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setPdfImportBase64(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleExtractPdfQuestions = async () => {
+    if (!pdfImportSubjId) {
+      setPdfImportError('Please select an assigned subject.');
+      return;
+    }
+    if (!pdfImportBase64 && pdfImportRawText.trim().length < 20) {
+      setPdfImportError('Please upload a Question Bank PDF file or paste at least 20 characters of question bank text.');
+      return;
+    }
+
+    setIsExtractingPdf(true);
+    setPdfImportError('');
+    setExtractedPdfCandidates([]);
+    try {
+      const res = await fetch('/api/questions/extract-pdf', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          subjectId: pdfImportSubjId,
+          defaultModuleId: parseInt(pdfImportDefaultModule, 10) || 1,
+          pdfBase64: pdfImportBase64 || undefined,
+          rawText: pdfImportRawText.trim() || undefined,
+          fileName: pdfImportFileName || 'question-bank.pdf',
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setPdfImportError(data.error || 'Failed to extract questions from PDF.');
+        return;
+      }
+      const list = Array.isArray(data.questions) ? data.questions : [];
+      setPdfExtractMethod(data.method || '');
+      setExtractedPdfCandidates(
+        list.map((item: any) => ({
+          selected: true,
+          moduleId: Number(item.moduleId) || 1,
+          topic: String(item.topic || ''),
+          questionText: String(item.questionText || ''),
+          marks: Number(item.marks) || 10,
+          bloomsLevel: (item.bloomsLevel as BloomsLevel) || 'L2 - Understand',
+          courseOutcome: String(item.courseOutcome || 'CO1'),
+          difficulty: (item.difficulty as Difficulty) || 'Medium',
+          solution: String(item.solution || ''),
+        }))
+      );
+    } catch {
+      setPdfImportError('Network error while extracting questions from PDF.');
+    } finally {
+      setIsExtractingPdf(false);
+    }
+  };
+
+  const handleBulkImportExtractedQuestions = async () => {
+    const selected = extractedPdfCandidates.filter((q) => q.selected);
+    if (selected.length === 0) {
+      setPdfImportError('Select at least one extracted question to add to the Question Bank.');
+      return;
+    }
+    const invalidSol = selected.find((q) => !q.solution || q.solution.trim().length < 10);
+    if (invalidSol) {
+      setPdfImportError('Every selected question must have a solution of at least 10 characters.');
+      return;
+    }
+
+    setIsImportingPdf(true);
+    setPdfImportError('');
+    try {
+      const res = await fetch('/api/questions/bulk-import', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          subjectId: pdfImportSubjId,
+          questions: selected,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setPdfImportError(data.error || 'Failed to import extracted questions.');
+        return;
+      }
+
+      await loadData();
+      setShowPdfImportModal(false);
+      setToastMsg(
+        `Added ${data.importedCount || selected.length} question(s) from PDF into Question Bank${
+          data.skippedDuplicatesCount ? ` (${data.skippedDuplicatesCount} duplicate skipped)` : ''
+        }.`
+      );
+      setTimeout(() => setToastMsg(''), 5000);
+    } catch {
+      setPdfImportError('Network error while importing questions into Question Bank.');
+    } finally {
+      setIsImportingPdf(false);
+    }
   };
 
   // Handle Update Profile
@@ -766,6 +930,15 @@ export const FacultyDashboard: React.FC<Props> = ({ currentUser }) => {
                 className="w-full lg:w-auto px-3 py-1.5 border border-slate-300 text-slate-700 hover:bg-slate-50 rounded-md font-medium transition-colors text-center cursor-pointer"
               >
                 CO Manager
+              </button>
+
+              <button
+                onClick={handleOpenPdfImportModal}
+                disabled={assignedSubjects.length === 0}
+                className="w-full lg:w-auto px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-md font-semibold transition-colors flex items-center justify-center gap-1.5 shadow-xs cursor-pointer"
+              >
+                <Upload className="w-4 h-4 shrink-0" />
+                <span>Import from PDF</span>
               </button>
 
               <button
@@ -1609,6 +1782,356 @@ export const FacultyDashboard: React.FC<Props> = ({ currentUser }) => {
             loadData();
           }}
         />
+      )}
+
+      {/* IMPORT QUESTION BANK PDF MODAL */}
+      {showPdfImportModal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-sm animate-in fade-in">
+          <div className="bg-white rounded-xl shadow-2xl max-w-4xl w-full border border-slate-200 overflow-hidden max-h-[92vh] flex flex-col">
+            <div className="bg-slate-900 text-white px-6 py-4 flex items-center justify-between border-b border-slate-800">
+              <div className="min-w-0">
+                <h3 className="text-base font-bold text-white flex items-center gap-2">
+                  <Upload className="w-4 h-4 text-emerald-400 shrink-0" />
+                  <span>Import Questions from PDF Question Bank</span>
+                </h3>
+                <p className="text-xs text-slate-300 mt-0.5">
+                  Upload a subject Question Bank PDF to automatically extract questions, map modules &amp; Bloom&apos;s levels, and add them in bulk.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowPdfImportModal(false)}
+                className="text-slate-400 hover:text-white text-lg cursor-pointer shrink-0"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-6 space-y-4 overflow-y-auto flex-1 text-xs">
+              {pdfImportError && (
+                <div className="p-3 bg-rose-50 border border-rose-200 rounded-md text-rose-700 flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{pdfImportError}</span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Target Subject (Assigned Only) *
+                  </label>
+                  <select
+                    value={pdfImportSubjId}
+                    onChange={(e) => setPdfImportSubjId(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  >
+                    {assignedSubjects.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.code} - {s.name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block font-semibold text-slate-700 mb-1">
+                    Default Module (if PDF omits module headers)
+                  </label>
+                  <select
+                    value={pdfImportDefaultModule}
+                    onChange={(e) => setPdfImportDefaultModule(e.target.value)}
+                    className="w-full px-3 py-2 border border-slate-300 rounded-md bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  >
+                    <option value="1">Module 1</option>
+                    <option value="2">Module 2</option>
+                    <option value="3">Module 3</option>
+                    <option value="4">Module 4</option>
+                    <option value="5">Module 5</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="p-4 bg-slate-50 border border-dashed border-slate-300 rounded-lg space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div className="space-y-1">
+                    <label className="block font-bold text-slate-800">
+                      Upload Question Bank PDF (.pdf or .txt)
+                    </label>
+                    <p className="text-[11px] text-slate-500">
+                      Supports module headings (Module 1..5), numbered questions (1., Q1, 1.a), marks tags ([10M], (5 Marks)), CO/Bloom tags, and Solution/Answer sections.
+                    </p>
+                  </div>
+                  <input
+                    type="file"
+                    accept="application/pdf,.pdf,.txt,text/plain"
+                    onChange={handlePdfFileSelected}
+                    className="text-xs file:mr-3 file:py-1.5 file:px-3 file:rounded-md file:border-0 file:text-xs file:font-semibold file:bg-indigo-600 file:text-white hover:file:bg-indigo-700 cursor-pointer max-w-full"
+                  />
+                </div>
+
+                {pdfImportFileName && (
+                  <div className="text-[11px] font-mono text-indigo-800 bg-indigo-50 border border-indigo-200 px-2.5 py-1.5 rounded flex items-center justify-between gap-2">
+                    <span className="truncate">Selected file: {pdfImportFileName}</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPdfImportFileName('');
+                        setPdfImportBase64('');
+                      }}
+                      className="text-rose-700 hover:underline shrink-0 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    Or paste raw Question Bank text (optional fallback):
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={pdfImportRawText}
+                    onChange={(e) => setPdfImportRawText(e.target.value)}
+                    placeholder="Module 1&#10;1. Explain KDD architecture with a neat diagram. [10M]&#10;Answer: KDD comprises data selection, cleaning, transformation, mining, and evaluation."
+                    className="w-full px-3 py-2 border border-slate-300 rounded-md bg-white font-mono text-[11px] focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={handleExtractPdfQuestions}
+                    disabled={isExtractingPdf}
+                    className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-bold rounded-md flex items-center gap-1.5 cursor-pointer"
+                  >
+                    {isExtractingPdf ? (
+                      <>
+                        <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                        <span>Extracting Questions...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Sparkles className="w-3.5 h-3.5" />
+                        <span>Extract Questions from PDF</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {/* Extracted Question Candidates Preview & Editor */}
+              {extractedPdfCandidates.length > 0 && (
+                <div className="space-y-3 pt-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h4 className="font-bold text-slate-900 text-sm">
+                        Extracted Questions Preview ({extractedPdfCandidates.filter((q) => q.selected).length} / {extractedPdfCandidates.length} selected)
+                      </h4>
+                      <span className="text-[11px] text-slate-500 font-mono">
+                        Extractor: {pdfExtractMethod === 'hybrid_gemini_pdf' ? 'AI Structured PDF Extractor' : 'Deterministic Syllabus PDF Parser'}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExtractedPdfCandidates((prev) => prev.map((q) => ({ ...q, selected: true })))
+                        }
+                        className="px-2.5 py-1 border border-slate-300 rounded text-[11px] font-semibold hover:bg-slate-50 cursor-pointer"
+                      >
+                        Select All
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExtractedPdfCandidates((prev) => prev.map((q) => ({ ...q, selected: false })))
+                        }
+                        className="px-2.5 py-1 border border-slate-300 rounded text-[11px] font-semibold hover:bg-slate-50 cursor-pointer"
+                      >
+                        Deselect All
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="space-y-3 max-h-[38vh] overflow-y-auto pr-1">
+                    {extractedPdfCandidates.map((cand, idx) => (
+                      <div
+                        key={idx}
+                        className={`p-3.5 rounded-lg border space-y-2.5 ${
+                          cand.selected
+                            ? 'bg-white border-indigo-200 shadow-2xs'
+                            : 'bg-slate-50 border-slate-200 opacity-65'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <label className="inline-flex items-center gap-2 font-bold text-slate-900 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={cand.selected}
+                              onChange={(e) => {
+                                const checked = e.target.checked;
+                                setExtractedPdfCandidates((prev) =>
+                                  prev.map((row, rIdx) => (rIdx === idx ? { ...row, selected: checked } : row))
+                                );
+                              }}
+                              className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                            />
+                            <span>Question #{idx + 1}</span>
+                          </label>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <select
+                              value={cand.moduleId}
+                              onChange={(e) => {
+                                const val = parseInt(e.target.value, 10) || 1;
+                                setExtractedPdfCandidates((prev) =>
+                                  prev.map((row, rIdx) => (rIdx === idx ? { ...row, moduleId: val } : row))
+                                );
+                              }}
+                              className="px-2 py-1 border border-slate-300 rounded bg-slate-50 text-[11px] font-mono"
+                            >
+                              {[1, 2, 3, 4, 5].map((m) => (
+                                <option key={m} value={m}>
+                                  Mod {m}
+                                </option>
+                              ))}
+                            </select>
+                            <select
+                              value={cand.marks}
+                              onChange={(e) => {
+                                const val = parseInt(e.target.value, 10) || 10;
+                                setExtractedPdfCandidates((prev) =>
+                                  prev.map((row, rIdx) => (rIdx === idx ? { ...row, marks: val } : row))
+                                );
+                              }}
+                              className="px-2 py-1 border border-slate-300 rounded bg-slate-50 text-[11px] font-mono"
+                            >
+                              <option value={5}>5M</option>
+                              <option value={10}>10M</option>
+                              <option value={15}>15M</option>
+                              <option value={20}>20M</option>
+                            </select>
+                            <select
+                              value={cand.courseOutcome}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setExtractedPdfCandidates((prev) =>
+                                  prev.map((row, rIdx) => (rIdx === idx ? { ...row, courseOutcome: val } : row))
+                                );
+                              }}
+                              className="px-2 py-1 border border-slate-300 rounded bg-slate-50 text-[11px] font-mono"
+                            >
+                              <option value="CO1">CO1</option>
+                              <option value="CO2">CO2</option>
+                              <option value="CO3">CO3</option>
+                              <option value="CO4">CO4</option>
+                            </select>
+                            <select
+                              value={cand.bloomsLevel}
+                              onChange={(e) => {
+                                const val = e.target.value as BloomsLevel;
+                                setExtractedPdfCandidates((prev) =>
+                                  prev.map((row, rIdx) => (rIdx === idx ? { ...row, bloomsLevel: val } : row))
+                                );
+                              }}
+                              className="px-2 py-1 border border-slate-300 rounded bg-slate-50 text-[11px] font-mono"
+                            >
+                              <option value="L1 - Remember">L1 - Remember</option>
+                              <option value="L2 - Understand">L2 - Understand</option>
+                              <option value="L3 - Apply">L3 - Apply</option>
+                              <option value="L4 - Analyze">L4 - Analyze</option>
+                              <option value="L5 - Evaluate">L5 - Evaluate</option>
+                              <option value="L6 - Create">L6 - Create</option>
+                            </select>
+                            <select
+                              value={cand.difficulty}
+                              onChange={(e) => {
+                                const val = e.target.value as Difficulty;
+                                setExtractedPdfCandidates((prev) =>
+                                  prev.map((row, rIdx) => (rIdx === idx ? { ...row, difficulty: val } : row))
+                                );
+                              }}
+                              className="px-2 py-1 border border-slate-300 rounded bg-slate-50 text-[11px] font-mono"
+                            >
+                              <option value="Easy">Easy</option>
+                              <option value="Medium">Medium</option>
+                              <option value="Hard">Hard</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 gap-2">
+                          <input
+                            type="text"
+                            value={cand.topic}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setExtractedPdfCandidates((prev) =>
+                                prev.map((row, rIdx) => (rIdx === idx ? { ...row, topic: val } : row))
+                              );
+                            }}
+                            placeholder="Syllabus Topic..."
+                            className="w-full px-2.5 py-1.5 border border-slate-200 rounded text-[11px] font-medium bg-slate-50"
+                          />
+                          <textarea
+                            rows={2}
+                            value={cand.questionText}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setExtractedPdfCandidates((prev) =>
+                                prev.map((row, rIdx) => (rIdx === idx ? { ...row, questionText: val } : row))
+                              );
+                            }}
+                            className="w-full px-2.5 py-1.5 border border-slate-300 rounded text-xs text-slate-900"
+                          />
+                          <textarea
+                            rows={2}
+                            value={cand.solution}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setExtractedPdfCandidates((prev) =>
+                                prev.map((row, rIdx) => (rIdx === idx ? { ...row, solution: val } : row))
+                              );
+                            }}
+                            placeholder="Model Solution (mandatory)..."
+                            className="w-full px-2.5 py-1.5 border border-emerald-200 bg-emerald-50/30 rounded text-[11px] text-slate-800"
+                          />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            <div className="px-6 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-3 text-xs">
+              <button
+                type="button"
+                onClick={() => setShowPdfImportModal(false)}
+                className="px-4 py-2 border border-slate-300 rounded-md text-slate-700 hover:bg-white font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+
+              {extractedPdfCandidates.length > 0 && (
+                <button
+                  type="button"
+                  disabled={isImportingPdf || extractedPdfCandidates.filter((q) => q.selected).length === 0}
+                  onClick={handleBulkImportExtractedQuestions}
+                  className="px-5 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold rounded-md shadow-xs flex items-center gap-1.5 cursor-pointer"
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>
+                    {isImportingPdf
+                      ? 'Importing into Question Bank...'
+                      : `Add ${extractedPdfCandidates.filter((q) => q.selected).length} Questions to Question Bank`}
+                  </span>
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
       )}
 
       {/* In-App Toast Message */}

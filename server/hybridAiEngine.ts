@@ -1107,3 +1107,365 @@ export function analyticsToCsv(
   lines.push(`Duplicate / Repeated Pairs,${analytics.duplicatePairsCount}`);
   return lines.join('\n');
 }
+
+export interface ExtractedPdfQuestion {
+  moduleId: number;
+  topic: string;
+  questionText: string;
+  marks: number;
+  bloomsLevel: BloomsLevel;
+  courseOutcome: string;
+  difficulty: Difficulty;
+  solution: string;
+}
+
+function matchBestTopicForModule(
+  subject: Subject,
+  moduleId: number,
+  textHint: string
+): string {
+  const mod = (subject.modules || []).find((m) => m.moduleNumber === moduleId);
+  const topics = (mod?.officialTopics || []).filter(Boolean);
+  if (topics.length === 0) {
+    return mod?.title || `Module ${moduleId}`;
+  }
+  const tokens = new Set(tokenizeNormalized(textHint));
+  let bestTopic = topics[0];
+  let bestScore = -1;
+  for (const t of topics) {
+    const tTokens = tokenizeNormalized(t);
+    let score = 0;
+    for (const tk of tTokens) {
+      if (tokens.has(tk)) score += 1;
+    }
+    if (textHint.toLowerCase().includes(t.toLowerCase())) {
+      score += 5;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestTopic = t;
+    }
+  }
+  return bestTopic;
+}
+
+function normalizeExtractedMarks(rawMarks: number | undefined, fallbackText: string): number {
+  if (rawMarks && Number.isFinite(rawMarks)) {
+    const rounded = Math.round(rawMarks);
+    if (rounded >= 8 && rounded <= 20) return 10;
+    if (rounded >= 4 && rounded <= 7) return 5;
+    if (rounded >= 2 && rounded <= 25) return rounded;
+  }
+  const lower = fallbackText.toLowerCase();
+  if (/\b(compare|derive|architect|design|trace|algorithm|construct|prove|illustrate.*diagram)\b/.test(lower)) {
+    return 10;
+  }
+  return fallbackText.length > 125 ? 10 : 5;
+}
+
+function synthesizeFallbackSolution(questionText: string, topic: string, subjectName: string, marks: number): string {
+  const cleanTopic = topic || subjectName;
+  const verbs = questionText.trim().slice(0, 120);
+  if (marks >= 10) {
+    return `Comprehensive ${marks}-mark ${subjectName} solution covering ${cleanTopic}: Define the core principles behind "${verbs}", illustrate the architecture/algorithmic workflow step-by-step with neat notation, analyze complexity or operational trade-offs, and conclude with a practical enterprise use-case.`;
+  }
+  return `Structured ${marks}-mark answer on ${cleanTopic} (${subjectName}): State the formal definition, highlight key mechanisms and properties relevant to "${verbs}", and provide a concise technical example.`;
+}
+
+function romanToNumber(roman: string): number | null {
+  const map: Record<string, number> = { I: 1, II: 2, III: 3, IV: 4, V: 5 };
+  return map[roman.toUpperCase()] || null;
+}
+
+export function parseQuestionsFromPdfTextDeterministically(
+  rawText: string,
+  subject: Subject,
+  defaultModuleId: number = 1
+): ExtractedPdfQuestion[] {
+  const validMods = new Set((subject.modules || []).map((m) => m.moduleNumber));
+  const fallbackMod = validMods.has(defaultModuleId) ? defaultModuleId : (subject.modules?.[0]?.moduleNumber || 1);
+
+  const lines = String(rawText || '')
+    .split(/\r?\n/)
+    .map((l) => l.replace(/\s+/g, ' ').trim())
+    .filter((l) => l.length > 0);
+
+  let activeModuleId = fallbackMod;
+  const rawBlocks: Array<{
+    moduleId: number;
+    text: string;
+    solutionLines: string[];
+    marksHint?: number;
+    coHint?: string;
+    bloomHint?: string;
+  }> = [];
+
+  let currentBlock: (typeof rawBlocks)[number] | null = null;
+  let inSolutionSection = false;
+
+  const moduleHeaderRegex = /^(?:module|unit|mod)\s*[-–—:]?\s*([1-5]|I{1,3}|IV|V)\b/i;
+  const qStartRegex = /^(?:Q\.?\s*\d+[a-z]?|\d+\s*[.)]|\d+\s*\.\s*[a-z]\s*[.)]?|\([a-z0-9]{1,3}\))\s+(.+)$/i;
+  const solStartRegex = /^(?:answer|ans|solution|model\s*(?:answer|solution)|key)\s*[:\-–—]\s*(.*)$/i;
+
+  const flushBlock = () => {
+    if (!currentBlock) return;
+    const cleanedText = currentBlock.text.trim();
+    if (cleanedText.length >= 16 && !/^(?:page\s+\d+|usn|subject\s*code|semester|time:|max\.?\s*marks)/i.test(cleanedText)) {
+      rawBlocks.push(currentBlock);
+    }
+    currentBlock = null;
+    inSolutionSection = false;
+  };
+
+  for (const line of lines) {
+    const modMatch = line.match(moduleHeaderRegex);
+    if (modMatch && line.length < 110) {
+      const parsedNum = /^\d+$/.test(modMatch[1]) ? parseInt(modMatch[1], 10) : (romanToNumber(modMatch[1]) || fallbackMod);
+      if (validMods.size === 0 || validMods.has(parsedNum)) {
+        flushBlock();
+        activeModuleId = parsedNum;
+        continue;
+      }
+    }
+
+    const solMatch = line.match(solStartRegex);
+    if (solMatch && currentBlock) {
+      inSolutionSection = true;
+      if (solMatch[1]?.trim()) {
+        currentBlock.solutionLines.push(solMatch[1].trim());
+      }
+      continue;
+    }
+
+    const qMatch = line.match(qStartRegex);
+    if (qMatch) {
+      flushBlock();
+      let qBody = qMatch[1].trim();
+      let marksHint: number | undefined;
+      let coHint: string | undefined;
+      let bloomHint: string | undefined;
+
+      const marksMatch = qBody.match(/(?:\[|\()?\b(\d{1,2})\s*(?:M|Marks?)\b(?:\]|\))?/i);
+      if (marksMatch) {
+        marksHint = parseInt(marksMatch[1], 10);
+        qBody = qBody.replace(marksMatch[0], '').trim();
+      }
+      const coMatch = qBody.match(/\b(CO\s*[1-4])\b/i);
+      if (coMatch) {
+        coHint = coMatch[1].replace(/\s+/g, '').toUpperCase();
+        qBody = qBody.replace(coMatch[0], '').trim();
+      }
+      const bloomMatch = qBody.match(/\b(L[1-6])\b/i);
+      if (bloomMatch) {
+        bloomHint = bloomMatch[1].toUpperCase();
+        qBody = qBody.replace(bloomMatch[0], '').trim();
+      }
+
+      qBody = qBody.replace(/^[\[\](),\-–—:|]+|[\[\],\-–—:|]+$/g, '').trim();
+      currentBlock = {
+        moduleId: activeModuleId,
+        text: qBody,
+        solutionLines: [],
+        marksHint,
+        coHint,
+        bloomHint,
+      };
+      continue;
+    }
+
+    if (currentBlock) {
+      if (inSolutionSection) {
+        currentBlock.solutionLines.push(line);
+      } else if (currentBlock.text.length < 450 && !/^(?:OR|module\s+\d|part\s+[a-z])/i.test(line)) {
+        currentBlock.text += ' ' + line;
+      }
+    } else if (line.endsWith('?') && line.length >= 22) {
+      currentBlock = {
+        moduleId: activeModuleId,
+        text: line,
+        solutionLines: [],
+      };
+    }
+  }
+  flushBlock();
+
+  // Deduplicate and format results
+  const seenTexts = new Set<string>();
+  const results: ExtractedPdfQuestion[] = [];
+  for (const blk of rawBlocks) {
+    let qText = blk.text.replace(/\s+/g, ' ').trim();
+    const inlineMarks = qText.match(/(?:\[|\()\s*(\d{1,2})\s*(?:M|Marks?)?\s*(?:\]|\))\s*$/i);
+    if (inlineMarks) {
+      if (!blk.marksHint) blk.marksHint = parseInt(inlineMarks[1], 10);
+      qText = qText.slice(0, inlineMarks.index).trim();
+    }
+    const normKey = qText.toLowerCase();
+    if (qText.length < 16 || seenTexts.has(normKey)) continue;
+    seenTexts.add(normKey);
+
+    const moduleId = validMods.size === 0 || validMods.has(blk.moduleId) ? blk.moduleId : fallbackMod;
+    const topic = matchBestTopicForModule(subject, moduleId, qText);
+    const marks = normalizeExtractedMarks(blk.marksHint, qText);
+    const bloomsLevel = normalizeBloomsLevel(blk.bloomHint, qText);
+    const difficulty = inferDifficulty(bloomsLevel, marks);
+    const courseOutcome = blk.coHint && /^CO[1-4]$/.test(blk.coHint) ? blk.coHint : `CO${Math.min(4, moduleId)}`;
+    const parsedSol = blk.solutionLines.join(' ').replace(/\s+/g, ' ').trim();
+    const solution =
+      parsedSol.length >= 15
+        ? parsedSol
+        : synthesizeFallbackSolution(qText, topic, subject.name, marks);
+
+    results.push({
+      moduleId,
+      topic,
+      questionText: qText,
+      marks,
+      bloomsLevel,
+      courseOutcome,
+      difficulty,
+      solution,
+    });
+  }
+
+  return results;
+}
+
+export async function extractQuestionsFromPdfTextHybrid(params: {
+  rawText: string;
+  subject: Subject;
+  defaultModuleId?: number;
+  genAI?: GoogleGenAI | null;
+}): Promise<{
+  questions: ExtractedPdfQuestion[];
+  method: 'hybrid_gemini_pdf' | 'deterministic_pdf_parser';
+  quotaNotice?: string;
+}> {
+  const { rawText, subject, defaultModuleId = 1, genAI } = params;
+  const deterministicQuestions = parseQuestionsFromPdfTextDeterministically(rawText, subject, defaultModuleId);
+  const validMods = new Set((subject.modules || []).map((m) => m.moduleNumber));
+  const fallbackMod = validMods.has(defaultModuleId) ? defaultModuleId : (subject.modules?.[0]?.moduleNumber || 1);
+
+  if (genAI && !shouldSkipGemini() && rawText.trim().length >= 30) {
+    try {
+      const syllabusGuide = (subject.modules || [])
+        .map((m) => `Module ${m.moduleNumber} (${m.title}): ${(m.officialTopics || []).join(', ')}`)
+        .join('\n');
+
+      const trimmedText = rawText.slice(0, 22000);
+      const prompt = `Extract ALL academic examination / question bank questions from the following PDF text for "${subject.code} - ${subject.name}".
+
+Official Modules & Syllabus Topics:
+${syllabusGuide}
+
+Rules:
+1. Extract every distinct question cleanly without numbering prefixes (like "1.", "Q1.", "a)").
+2. Map each question to the most relevant moduleId (1 to 5; use ${fallbackMod} if uncertain) and closest official topic string.
+3. Determine marks (prefer 5 or 10 based on question scope or PDF annotations), bloomsLevel ("L1 - Remember", "L2 - Understand", "L3 - Apply", "L4 - Analyze", "L5 - Evaluate", "L6 - Create"), courseOutcome (CO1..CO4), and difficulty ("Easy", "Medium", "Hard").
+4. If the PDF includes an Answer/Solution, extract it; otherwise write a crisp, accurate postgraduate model solution (at least 25 words).
+
+PDF Text:
+"""
+${trimmedText}
+"""`;
+
+      const aiPromise = genAI.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: prompt,
+        config: {
+          responseMimeType: 'application/json',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              questions: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    moduleId: { type: Type.INTEGER },
+                    topic: { type: Type.STRING },
+                    questionText: { type: Type.STRING },
+                    marks: { type: Type.INTEGER },
+                    bloomsLevel: { type: Type.STRING },
+                    courseOutcome: { type: Type.STRING },
+                    difficulty: { type: Type.STRING },
+                    solution: { type: Type.STRING },
+                  },
+                  required: ['moduleId', 'questionText', 'marks', 'solution'],
+                },
+              },
+            },
+            required: ['questions'],
+          },
+        },
+      });
+
+      const timeoutPromise = new Promise((_, reject) =>
+        setTimeout(() => reject(new Error('PDF question extraction timeout')), 20000)
+      );
+      const res = (await Promise.race([aiPromise, timeoutPromise])) as any;
+      if (res?.text) {
+        const parsed = JSON.parse(res.text);
+        if (Array.isArray(parsed?.questions) && parsed.questions.length > 0) {
+          const seen = new Set<string>();
+          const normalized: ExtractedPdfQuestion[] = [];
+          for (const item of parsed.questions) {
+            const qText = String(item.questionText || '').replace(/\s+/g, ' ').trim();
+            if (qText.length < 12 || seen.has(qText.toLowerCase())) continue;
+            seen.add(qText.toLowerCase());
+
+            const rawMod = Number(item.moduleId);
+            const moduleId = validMods.size === 0 || validMods.has(rawMod) ? (rawMod || fallbackMod) : fallbackMod;
+            const marks = normalizeExtractedMarks(Number(item.marks), qText);
+            const bloomsLevel = normalizeBloomsLevel(item.bloomsLevel, qText);
+            const diffRaw = String(item.difficulty || '').toLowerCase();
+            const difficulty: Difficulty =
+              diffRaw === 'hard'
+                ? 'Hard'
+                : diffRaw === 'easy'
+                ? 'Easy'
+                : diffRaw === 'medium'
+                ? 'Medium'
+                : inferDifficulty(bloomsLevel, marks);
+            const coRaw = String(item.courseOutcome || '').toUpperCase().trim();
+            const courseOutcome = /^CO[1-4]$/.test(coRaw) ? coRaw : `CO${Math.min(4, moduleId)}`;
+            const topic = String(item.topic || '').trim() || matchBestTopicForModule(subject, moduleId, qText);
+            const rawSol = String(item.solution || '').trim();
+            const solution =
+              rawSol.length >= 15
+                ? rawSol
+                : synthesizeFallbackSolution(qText, topic, subject.name, marks);
+
+            normalized.push({
+              moduleId,
+              topic,
+              questionText: qText,
+              marks,
+              bloomsLevel,
+              courseOutcome,
+              difficulty,
+              solution,
+            });
+          }
+
+          if (normalized.length > 0) {
+            return {
+              questions: normalized,
+              method: 'hybrid_gemini_pdf',
+            };
+          }
+        }
+      }
+    } catch (err) {
+      noteGeminiQuotaError(err, 'PDF question extraction');
+    }
+  }
+
+  const quotaStatus = getGeminiQuotaStatus();
+  return {
+    questions: deterministicQuestions,
+    method: 'deterministic_pdf_parser',
+    quotaNotice: quotaStatus.notice || undefined,
+  };
+}
+

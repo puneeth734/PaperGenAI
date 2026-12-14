@@ -36,6 +36,7 @@ import {
   QuestionReviewStatus,
   ExamBlueprint,
   BloomsLevel,
+  Difficulty,
   ExamType,
   PaperCategory,
   SeeSecurityStatus,
@@ -68,6 +69,7 @@ import {
   shouldSkipGemini,
   noteGeminiQuotaError,
   getGeminiQuotaStatus,
+  extractQuestionsFromPdfTextHybrid,
 } from './server/hybridAiEngine.ts';
 
 dotenv.config();
@@ -515,6 +517,86 @@ async function extractTextFromPdfBufferAsync(pdfBuffer: Buffer): Promise<string>
   }
 
   return extractTextFromPdfBuffer(pdfBuffer);
+}
+
+async function extractTextFromQuestionBankPdfBuffer(pdfBuffer: Buffer): Promise<string> {
+  try {
+    const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+    const loadingTask = pdfjs.getDocument({
+      data: new Uint8Array(pdfBuffer),
+      verbosity: 0,
+      useWorkerFetch: false,
+    });
+    const doc = await loadingTask.promise;
+    const pagesText: string[] = [];
+
+    for (let pageNum = 1; pageNum <= doc.numPages; pageNum++) {
+      const page = await doc.getPage(pageNum);
+      const tc = await page.getTextContent();
+      type LineBucket = { y: number; items: { x: number; w: number; str: string }[] };
+      const buckets: LineBucket[] = [];
+
+      for (const rawItem of tc.items as any[]) {
+        const str = String(rawItem?.str || '');
+        if (!str.trim() && !rawItem?.hasEOL) continue;
+        const x = Number(rawItem?.transform?.[4] ?? 0);
+        const y = Number(rawItem?.transform?.[5] ?? 0);
+        const w = Number(rawItem?.width ?? 0);
+        const existing = buckets.find((b) => Math.abs(b.y - y) <= 4);
+        if (existing) {
+          existing.items.push({ x, w, str });
+        } else {
+          buckets.push({ y, items: [{ x, w, str }] });
+        }
+      }
+
+      buckets.sort((a, b) => b.y - a.y);
+      const pageLines: string[] = [];
+      for (const bucket of buckets) {
+        bucket.items.sort((a, b) => a.x - b.x);
+        let lineText = '';
+        let prevEnd = -1;
+        for (const it of bucket.items) {
+          const piece = it.str;
+          if (!piece.trim()) continue;
+          if (lineText.length > 0) {
+            const gap = prevEnd >= 0 ? it.x - prevEnd : 4;
+            const needsSpace = gap > 1.5 && !lineText.endsWith(' ') && !piece.startsWith(' ');
+            lineText += (needsSpace ? ' ' : '') + piece;
+          } else {
+            lineText = piece;
+          }
+          prevEnd = it.x + Math.max(it.w, 0);
+        }
+        const normalized = lineText.replace(/\s{2,}/g, ' ').trim();
+        if (normalized) pageLines.push(normalized);
+      }
+
+      if (pageLines.length > 0) {
+        pagesText.push(pageLines.join('\n'));
+      }
+    }
+
+    const combined = pagesText.join('\n').trim();
+    if (combined.length >= 20) {
+      return combined;
+    }
+  } catch {
+    // Fall back to raw PDF text extractor
+  }
+  return extractTextFromPdfBuffer(pdfBuffer);
+}
+
+function isActorAssignedToSubject(actor: User, subject: Subject): boolean {
+  if (actor.role === 'ADMIN' || actor.role === 'HOD') return true;
+  if (subject.assignedFacultyId === actor.id) return true;
+  if (actor.lecturerId && subject.assignedFacultyLecturerId === actor.lecturerId) return true;
+  return facultyAssignments.some(
+    (fa) =>
+      fa.isActive !== false &&
+      fa.subjectId === subject.id &&
+      (fa.facultyId === actor.id || (actor.lecturerId && fa.lecturerId === actor.lecturerId))
+  );
 }
 
 /**
@@ -4616,6 +4698,7 @@ app.post('/api/questions', (req: Request, res: Response) => {
   );
 
   questionBank.push(draftQuestion);
+  subject.questionBankCount = questionBank.filter((q) => q.subjectId === subject.id).length;
   recordAuditLog({
     actor,
     action: 'QUESTION_CREATED',
@@ -4626,6 +4709,192 @@ app.post('/api/questions', (req: Request, res: Response) => {
   });
   persistState();
   return res.json({ success: true, question: draftQuestion });
+});
+
+// Faculty PDF Question Bank Upload & Auto-Extraction (Preview before importing)
+app.post('/api/questions/extract-pdf', async (req: Request, res: Response) => {
+  const actor = requireRoles(req, res, ['ADMIN', 'HOD', 'FACULTY']);
+  if (!actor) return;
+
+  const { subjectId, defaultModuleId, pdfBase64, rawText, fileName } = req.body || {};
+  if (!subjectId) {
+    return res.status(400).json({ error: 'Please select an assigned subject before uploading a Question Bank PDF.' });
+  }
+
+  const subject = subjects.find((s) => s.id === subjectId);
+  if (!subject) {
+    return res.status(404).json({ error: 'Selected subject not found.' });
+  }
+  if (!isActorAssignedToSubject(actor, subject)) {
+    return res.status(403).json({
+      error: `Access denied. You are not assigned to ${subject.code} (${subject.name}).`,
+    });
+  }
+
+  let extractedText = typeof rawText === 'string' ? rawText.trim() : '';
+  if (typeof pdfBase64 === 'string' && pdfBase64.trim().length > 0) {
+    try {
+      const cleanedB64 = pdfBase64.replace(/^data:[^;]+;base64,/i, '').trim();
+      const buffer = Buffer.from(cleanedB64, 'base64');
+      if (buffer.length > 0) {
+        const pdfText = await extractTextFromQuestionBankPdfBuffer(buffer);
+        if (pdfText && pdfText.trim().length > extractedText.length) {
+          extractedText = pdfText.trim();
+        }
+      }
+    } catch (err: any) {
+      return res.status(400).json({ error: err?.message || 'Unable to decode uploaded PDF file.' });
+    }
+  }
+
+  if (!extractedText || extractedText.length < 20) {
+    return res.status(400).json({
+      error:
+        'No readable text could be extracted from the uploaded PDF (it may be a scanned image-only PDF). Please upload a selectable-text PDF or paste the question bank text directly.',
+    });
+  }
+
+  const modNum = Math.min(5, Math.max(1, parseInt(String(defaultModuleId || '1'), 10) || 1));
+  const result = await extractQuestionsFromPdfTextHybrid({
+    rawText: extractedText,
+    subject,
+    defaultModuleId: modNum,
+    genAI,
+  });
+
+  if (!result.questions || result.questions.length === 0) {
+    return res.status(400).json({
+      error:
+        'Could not detect formatted questions inside the uploaded PDF. Ensure questions are numbered (e.g., 1., 2., Q1., (a)) or end with a question mark.',
+      extractedTextPreview: extractedText.slice(0, 600),
+    });
+  }
+
+  return res.json({
+    success: true,
+    subjectId: subject.id,
+    subjectCode: subject.code,
+    subjectName: subject.name,
+    fileName: fileName || 'question-bank.pdf',
+    totalExtracted: result.questions.length,
+    method: result.method,
+    quotaNotice: result.quotaNotice,
+    extractedTextPreview: extractedText.slice(0, 800),
+    questions: result.questions,
+  });
+});
+
+// Bulk Import Extracted Questions into Subject Question Bank
+app.post('/api/questions/bulk-import', (req: Request, res: Response) => {
+  const actor = requireRoles(req, res, ['ADMIN', 'HOD', 'FACULTY']);
+  if (!actor) return;
+
+  const { subjectId, questions: incomingQuestions } = req.body || {};
+  if (!subjectId || !Array.isArray(incomingQuestions) || incomingQuestions.length === 0) {
+    return res.status(400).json({ error: 'Subject ID and at least one extracted question are required.' });
+  }
+
+  const subject = subjects.find((s) => s.id === subjectId);
+  if (!subject) {
+    return res.status(404).json({ error: 'Selected subject not found.' });
+  }
+  if (!isActorAssignedToSubject(actor, subject)) {
+    return res.status(403).json({
+      error: `Access denied. You are not assigned to ${subject.code} (${subject.name}).`,
+    });
+  }
+
+  const today = new Date().toISOString().split('T')[0];
+  const existingNormalizedTexts = new Set(
+    questionBank
+      .filter((q) => q.subjectId === subject.id)
+      .map((q) => q.questionText.trim().toLowerCase().replace(/\s+/g, ' '))
+  );
+
+  const imported: QuestionBankItem[] = [];
+  let skippedDuplicatesCount = 0;
+
+  for (const raw of incomingQuestions.slice(0, 120)) {
+    const qText = String(raw?.questionText || '').replace(/\s+/g, ' ').trim();
+    const sol = String(raw?.solution || '').trim();
+    if (qText.length < 10 || sol.length < 10) continue;
+
+    const normText = qText.toLowerCase();
+    if (existingNormalizedTexts.has(normText)) {
+      skippedDuplicatesCount++;
+      continue;
+    }
+    existingNormalizedTexts.add(normText);
+
+    const modNum = Math.min(5, Math.max(1, parseInt(String(raw?.moduleId || '1'), 10) || 1));
+    const moduleDef = subject.modules.find((m) => m.moduleNumber === modNum);
+    const co = String(raw?.courseOutcome || `CO${Math.min(4, modNum)}`).trim().toUpperCase();
+    const matchedCO =
+      moduleDef?.courseOutcomes?.find((c) => c.code === co) ||
+      subject.courseOutcomes?.find((c) => c.code === co);
+    const resolvedBloom = normalizeBloomsLevel(raw?.bloomsLevel, qText);
+    const parsedMarks = Math.max(1, Math.min(25, parseInt(String(raw?.marks || '10'), 10) || 10));
+    const diffRaw = String(raw?.difficulty || '').toLowerCase();
+    const difficulty: Difficulty =
+      diffRaw === 'hard' ? 'Hard' : diffRaw === 'easy' ? 'Easy' : 'Medium';
+    const topic =
+      String(raw?.topic || '').trim() ||
+      moduleDef?.officialTopics?.[0] ||
+      moduleDef?.title ||
+      `Module ${modNum}`;
+
+    const item: QuestionBankItem = {
+      id: `q-pdf-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
+      subjectId: subject.id,
+      subjectCode: subject.code,
+      subjectName: subject.name,
+      moduleId: modNum,
+      topic,
+      courseOutcome: co,
+      coDescription: matchedCO?.description || '',
+      questionText: qText,
+      bloomsLevel: resolvedBloom,
+      difficulty,
+      marks: parsedMarks,
+      solution: sol,
+      createdBy: actor.name,
+      creatorLecturerId: actor.lecturerId || actor.employeeId || actor.id,
+      createdAt: today,
+      updatedAt: today,
+      usageCount: 0,
+      reviewStatus: actor.role === 'HOD' || actor.role === 'ADMIN' ? 'APPROVED' : 'PENDING_HOD_REVIEW',
+      version: 1,
+      versionHistory: [],
+    };
+
+    item.aiValidation = evaluateQuestionDeterministically(item, subject, questionBank);
+    questionBank.push(item);
+    imported.push(item);
+  }
+
+  subject.questionBankCount = questionBank.filter((q) => q.subjectId === subject.id).length;
+
+  if (imported.length === 0 && skippedDuplicatesCount === 0) {
+    return res.status(400).json({ error: 'No valid questions with solutions (>= 10 chars) were provided for import.' });
+  }
+
+  recordAuditLog({
+    actor,
+    action: 'QUESTIONS_BULK_IMPORTED_PDF',
+    targetType: 'QUESTION',
+    targetId: subject.id,
+    details: `${actor.name} (${actor.role}) imported ${imported.length} question(s) from PDF into ${subject.code} (${skippedDuplicatesCount} duplicate(s) skipped).`,
+    aiInvolved: true,
+  });
+  persistState();
+
+  return res.json({
+    success: true,
+    importedCount: imported.length,
+    skippedDuplicatesCount,
+    totalSubjectQuestions: subject.questionBankCount,
+    questions: imported,
+  });
 });
 
 app.put('/api/questions/:id', (req: Request, res: Response) => {
@@ -6419,9 +6688,6 @@ app.post('/api/admin/paper/:id/passcode', (req: Request, res: Response) => {
   if (!primaryPaper) {
     return res.status(404).json({ error: 'Question paper not found.' });
   }
-  if (resolvePaperCategory(primaryPaper) === 'CIE' || primaryPaper.examType === 'CIE') {
-    return res.status(403).json({ error: 'Admin Paper Collection is strictly for Semester End Examination (SEE) papers.' });
-  }
 
   const code = String(req.body?.code || '').trim();
   if (code.length < 6 || code.length > 64) {
@@ -6480,7 +6746,7 @@ app.post('/api/admin/paper/:id/passcode', (req: Request, res: Response) => {
     action: 'PAPER_PASSCODE_SET',
     targetType: 'SECURITY',
     targetId: primaryPaper.id,
-    details: `${actor.name} set a confidential passcode and saved ${updatedPapers.length} SEE paper(s) (${updatedPapers.map((p) => p.paperCode).join(', ')}) to Admin Paper Collection.`,
+    details: `${actor.name} set a confidential passcode and saved ${updatedPapers.length} paper(s) (${updatedPapers.map((p) => p.paperCode).join(', ')}) to Admin Paper Collection.`,
   });
   persistState();
 
@@ -6489,7 +6755,7 @@ app.post('/api/admin/paper/:id/passcode', (req: Request, res: Response) => {
     success: true,
     message:
       updatedPapers.length > 1
-        ? `Passcode set and ${updatedPapers.length} SEE paper sets saved to Paper Collection (locked).`
+        ? `Passcode set and ${updatedPapers.length} paper sets saved to Paper Collection (locked).`
         : `Passcode set and ${updatedPrimary.paperCode} saved to Paper Collection. Your passcode is required every time you open or print it.`,
     paper: redactConfidentialPaperForUser(updatedPrimary, actor, false),
     papers: updatedPapers.map((p) => redactConfidentialPaperForUser(p, actor, false)),
@@ -6611,7 +6877,7 @@ app.post('/api/paper/:id/see-main-download', (req: Request, res: Response) => {
   });
 });
 
-// Single Question Paper Generation Endpoint (ADMIN: SEE_MODEL & SEE_MAIN only | HOD: CIE only)
+// Single Question Paper Generation Endpoint (ADMIN: CIE, SEE_MODEL & SEE_MAIN | HOD: CIE only)
 app.post('/api/paper/generate', async (req: Request, res: Response) => {
   const actor = requireRoles(req, res, ['ADMIN', 'HOD']);
   if (!actor) return;
@@ -6629,12 +6895,6 @@ app.post('/api/paper/generate', async (req: Request, res: Response) => {
       : requestedCategoryRaw === 'CIE'
       ? 'CIE'
       : 'SEE_MODEL';
-
-  if (actor.role === 'ADMIN' && requestedCategory === 'CIE') {
-    return res.status(403).json({
-      error: 'Admin generates Semester End Examination (SEE) papers only. CIE papers are managed by HOD.',
-    });
-  }
 
   if (actor.role === 'HOD' && requestedCategory !== 'CIE') {
     recordAuditLog({
@@ -6698,9 +6958,9 @@ function resolvedPaperLabel(paper: GeneratedQuestionPaper): string {
   return 'CIE';
 }
 
-// Multi-Set Question Paper Generation (Admin Only: Set A, Set B, Set C — SEE only)
+// Multi-Set Question Paper Generation (ADMIN: CIE, SEE_MODEL, SEE_MAIN | HOD: CIE only; supports 1-10 papers in 1 click)
 app.post('/api/paper/generate-sets', async (req: Request, res: Response) => {
-  const actor = requireRoles(req, res, ['ADMIN']);
+  const actor = requireRoles(req, res, ['ADMIN', 'HOD']);
   if (!actor) return;
 
   const prevUsageById = new Map(questionBank.map((q) => [q.id, q.usageCount ?? 0]));
@@ -6720,31 +6980,75 @@ app.post('/api/paper/generate-sets', async (req: Request, res: Response) => {
         ? 'CIE'
         : 'SEE_MODEL';
 
-    if (requestedCategory === 'CIE') {
+    if (actor.role === 'HOD' && requestedCategory !== 'CIE') {
+      recordAuditLog({
+        actor,
+        action: 'UNAUTHORIZED_SEE_ACCESS_ATTEMPT',
+        targetType: 'SECURITY',
+        targetId: String(req.body?.subjectId || 'unknown'),
+        details: `Blocked HOD (${actor.name}) from multi-set ${requestedCategory} paper generation.`,
+      });
+      persistState();
       return res.status(403).json({
-        error: 'Admin multi-set generation is restricted to Semester End Examination (SEE) papers only.',
+        error: 'Access denied. HOD can generate CIE paper sets only. Semester End Examination (SEE) papers are restricted strictly to Admin.',
       });
     }
 
-    const requestedSets: Array<'Set A' | 'Set B' | 'Set C'> =
+    const resolvedExamType: 'CIE' | 'SEE' = requestedCategory === 'CIE' ? 'CIE' : 'SEE';
+    const rawCount = Number(req.body?.paperCount);
+    const requestedSets: string[] =
       Array.isArray(req.body.sets) && req.body.sets.length > 0
-        ? req.body.sets
+        ? req.body.sets.slice(0, 10).map((s: any) => String(s))
+        : Number.isFinite(rawCount) && rawCount >= 1
+        ? Array.from(
+            { length: Math.min(10, Math.max(1, Math.round(rawCount))) },
+            (_, idx) => `Set ${String.fromCharCode(65 + idx)}`
+          )
         : ['Set A', 'Set B', 'Set C'];
+
+    const strictZeroOverlap = Boolean(req.body?.strictZeroOverlap);
     const batchId = `set-batch-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`;
     const excludeIds = new Set<string>();
     const generatedSets: GeneratedQuestionPaper[] = [];
+    let rotatedAcrossSets = false;
 
     for (const setName of requestedSets) {
-      const paper = await generatePaperCore({
-        ...req.body,
-        paperCategory: requestedCategory,
-        examType: 'SEE',
-        batchId,
-        paperSet: setName,
-        excludeQuestionIds: Array.from(excludeIds),
-        lecturerId: req.body.lecturerId || actor.lecturerId || actor.employeeId || actor.id,
-        lecturerName: req.body.lecturerName || actor.name,
-      });
+      let paper: GeneratedQuestionPaper;
+      try {
+        paper = await generatePaperCore({
+          ...req.body,
+          paperCategory: requestedCategory,
+          examType: resolvedExamType,
+          batchId,
+          paperSet: setName,
+          excludeQuestionIds: Array.from(excludeIds),
+          lecturerId: req.body.lecturerId || actor.lecturerId || actor.employeeId || actor.id,
+          lecturerName: req.body.lecturerName || actor.name,
+        });
+      } catch (innerErr: any) {
+        if (
+          !strictZeroOverlap &&
+          excludeIds.size > 0 &&
+          innerErr instanceof InsufficientQuestionBankError
+        ) {
+          // Unique pool across prior sets was exhausted -> rotate least-used bank questions cleanly for this set
+          rotatedAcrossSets = true;
+          excludeIds.clear();
+          paper = await generatePaperCore({
+            ...req.body,
+            paperCategory: requestedCategory,
+            examType: resolvedExamType,
+            batchId,
+            paperSet: setName,
+            excludeQuestionIds: [],
+            lecturerId: req.body.lecturerId || actor.lecturerId || actor.employeeId || actor.id,
+            lecturerName: req.body.lecturerName || actor.name,
+          });
+        } else {
+          throw innerErr;
+        }
+      }
+
       paper.orPairs.forEach((pair) => {
         [...pair.questionA.subQuestions, ...pair.questionB.subQuestions].forEach((sq) => {
           excludeIds.add(sq.questionId);
@@ -6758,17 +7062,18 @@ app.post('/api/paper/generate-sets', async (req: Request, res: Response) => {
       action: 'PAPER_MULTI_SET_GENERATED',
       targetType: requestedCategory === 'SEE_MAIN' ? 'SECURITY' : 'PAPER',
       targetId: batchId,
-      details: `Generated ${generatedSets.length} unique ${requestedCategory} sets (${requestedSets.join(', ')}) for subject ${generatedSets[0]?.subjectCode || req.body.subjectId} strictly from Question Bank.`,
+      details: `${actor.name} (${actor.role}) generated ${generatedSets.length} ${requestedCategory} sets (${requestedSets.join(', ')}) for subject ${generatedSets[0]?.subjectCode || req.body.subjectId}${rotatedAcrossSets ? ' with least-used question rotation' : ' with zero cross-set overlap'}.`,
       aiInvolved: false,
     });
     persistState();
     return res.json({
       success: true,
       batchId,
+      rotatedAcrossSets,
       sets: generatedSets.map((p) => redactConfidentialPaperForUser(p, actor, isPaperUnlockedForActor(req, actor, p))),
     });
   } catch (err: any) {
-    // Roll back any partial sets/usageCount changes if Set B or Set C ran short of bank questions
+    // Roll back any partial sets/usageCount changes if any set fails
     if (generatedPapers.length > prevPapersCount) {
       generatedPapers.splice(0, generatedPapers.length - prevPapersCount);
     }
@@ -6941,13 +7246,63 @@ app.post('/api/paper/batch-generate', async (req: Request, res: Response) => {
   }
 });
 
-// Batch Save / Approve Papers to Paper Collection (Admin Only)
+// Batch Save / Approve Papers (Admin saves to Paper Collection with passcode; HOD saves CIE sets)
 app.post('/api/paper/batch-approve', (req: Request, res: Response) => {
-  const actor = requireRoles(req, res, ['ADMIN']);
+  const actor = requireRoles(req, res, ['ADMIN', 'HOD']);
   if (!actor) return;
   const { paperIds, passcode } = req.body;
   if (!Array.isArray(paperIds) || paperIds.length === 0) {
     return res.status(400).json({ error: 'Array of paper IDs required for batch approval.' });
+  }
+
+  const targetPapers = generatedPapers.filter((p) => paperIds.includes(p.id));
+  if (actor.role === 'HOD') {
+    const nonCie = targetPapers.find((p) => p.examType !== 'CIE' || resolvePaperCategory(p) !== 'CIE');
+    if (nonCie) {
+      return res.status(403).json({
+        error: 'Access denied. HOD can batch-save CIE papers only.',
+      });
+    }
+
+    let approvedCount = 0;
+    const nowStr = new Date().toLocaleString();
+    generatedPapers = generatedPapers.map((p) => {
+      if (paperIds.includes(p.id)) {
+        approvedCount++;
+        return {
+          ...p,
+          approved: true,
+          approvedAt: nowStr,
+          approvedByHodName: actor.name,
+          workflowStatus: 'HOD_APPROVED',
+          isConfidential: false,
+          schemeOfValuation:
+            Array.isArray(p.schemeOfValuation) && p.schemeOfValuation.length > 0
+              ? p.schemeOfValuation
+              : buildSchemeEntriesFromPairs(p.orPairs || []),
+          sharedWithHod: false,
+          sentToHodAt: undefined,
+          sentToHodByName: undefined,
+          releasedToFacultyAfterExam: false,
+          savedToCollection: false,
+        };
+      }
+      return p;
+    });
+
+    recordAuditLog({
+      actor,
+      action: 'BATCH_CIE_PAPERS_SAVED',
+      targetType: 'PAPER',
+      targetId: paperIds.join(','),
+      details: `HOD ${actor.name} saved ${approvedCount} CIE paper set(s) to official repository.`,
+    });
+    persistState();
+    return res.json({
+      success: true,
+      message: `Saved ${approvedCount} CIE paper set(s) to official repository.`,
+      approvedCount,
+    });
   }
 
   const trimmedCode = passcode !== undefined ? String(passcode).trim() : '';
@@ -6960,7 +7315,7 @@ app.post('/api/paper/batch-approve', (req: Request, res: Response) => {
   );
   if (missingPasscode) {
     return res.status(400).json({
-      error: 'Please set a confidential security passcode (min 6 chars) to save batch SEE papers to Paper Collection.',
+      error: 'Please set a confidential security passcode (min 6 chars) to save batch papers to Paper Collection.',
     });
   }
 
@@ -7005,13 +7360,13 @@ app.post('/api/paper/batch-approve', (req: Request, res: Response) => {
     action: 'BATCH_PAPER_CONFIDENTIAL_APPROVED',
     targetType: 'SECURITY',
     targetId: paperIds.join(','),
-    details: `${actor.name} saved & sealed ${approvedCount} confidential SEE papers in Paper Collection.`,
+    details: `${actor.name} saved & sealed ${approvedCount} confidential papers in Paper Collection.`,
   });
   persistState();
 
   return res.json({
     success: true,
-    message: `Saved and locked ${approvedCount} confidential SEE papers in Paper Collection.`,
+    message: `Saved and locked ${approvedCount} papers in Admin Paper Collection.`,
     approvedCount,
   });
 });
@@ -7033,7 +7388,7 @@ app.post('/api/paper/validate', (req: Request, res: Response) => {
   return res.json({ ...report, difficultyAnalysis });
 });
 
-// Save Paper (Admin: saves SEE paper with passcode into Paper Collection; HOD: saves CIE paper only)
+// Save Paper (Admin: saves CIE or SEE paper with passcode into Paper Collection; HOD: saves CIE paper only)
 app.post('/api/paper/save', (req: Request, res: Response) => {
   const actor = requireRoles(req, res, ['ADMIN', 'HOD']);
   if (!actor) return;
@@ -7048,12 +7403,6 @@ app.post('/api/paper/save', (req: Request, res: Response) => {
     paper.paperCategory ||
     paper.blueprintSnapshot?.paperCategory ||
     (existingPaper ? resolvePaperCategory(existingPaper) : paper.examType === 'CIE' ? 'CIE' : 'SEE_MODEL');
-
-  if (actor.role === 'ADMIN' && resolvedCat === 'CIE') {
-    return res.status(403).json({
-      error: 'Admin saves Semester End Examination (SEE) papers only. CIE papers are managed by HOD.',
-    });
-  }
 
   if (actor.role === 'HOD' && resolvedCat !== 'CIE') {
     return res.status(403).json({
@@ -7071,7 +7420,7 @@ app.post('/api/paper/save', (req: Request, res: Response) => {
   const hasExistingDedicatedPasscode = Boolean(existingPaper?.passcodeHash && existingPaper?.passcodeSalt);
   if (actor.role === 'ADMIN' && !hasExistingDedicatedPasscode && !trimmedPasscode) {
     return res.status(400).json({
-      error: 'Please enter a confidential security passcode (min 6 characters) to save this SEE paper to Paper Collection.',
+      error: 'Please enter a confidential security passcode (min 6 characters) to save this paper to Paper Collection.',
       requiresPasscode: true,
     });
   }
@@ -7239,15 +7588,14 @@ app.get('/api/paper/history', (req: Request, res: Response) => {
   const { subjectId, lecturerId, collectionOnly } = req.query;
   let filtered = [...generatedPapers];
   if (actor.role === 'HOD') {
-    // HOD accesses CIE papers only — never SEE papers
-    filtered = filtered.filter((p) => p.examType === 'CIE' && resolvePaperCategory(p) === 'CIE');
-  } else if (actor.role === 'ADMIN' && collectionOnly === 'true') {
-    // Paper Collection shows only saved SEE papers with passcode protection
+    // HOD accesses non-vault CIE papers only — never SEE papers or Admin Vault CIE papers
     filtered = filtered.filter(
-      (p) =>
-        p.examType === 'SEE' &&
-        resolvePaperCategory(p) !== 'CIE' &&
-        (Boolean(p.savedToCollection) || Boolean(p.passcodeHash && p.passcodeSalt))
+      (p) => p.examType === 'CIE' && resolvePaperCategory(p) === 'CIE' && !p.isConfidential && !p.savedToCollection
+    );
+  } else if (actor.role === 'ADMIN' && collectionOnly === 'true') {
+    // Paper Collection shows all saved SEE and CIE papers with passcode protection
+    filtered = filtered.filter(
+      (p) => Boolean(p.savedToCollection) || Boolean(p.passcodeHash && p.passcodeSalt)
     );
   }
   if (subjectId) {

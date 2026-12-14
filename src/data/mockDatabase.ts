@@ -12,6 +12,7 @@ import {
   ExamBlueprint,
   StudentPromotionRecord,
 } from '../types/index.ts';
+import { EXTRA_SUBJECT_QUESTION_BANKS } from './extraSubjectQuestions.ts';
 
 export const INITIAL_DEPARTMENTS: Department[] = [
   {
@@ -2155,7 +2156,8 @@ export const INITIAL_QUESTION_BANK: QuestionBankItem[] = [
     "solution": "Silhouette Coefficient s(i) = (b(i) - a(i)) / max(a(i), b(i)), where a(i) is mean intra-cluster cohesion distance and b(i) is nearest-cluster separation distance, spanning [-1, +1] (closer to +1 implies tight well-separated clusters). Applications: Spatial mining detects GIS hotspots; Web usage mining discovers clickstream personalization paths; Text mining automates TF-IDF topic modeling & sentiment classification.",
     "updatedAt": "2026-03-01",
     "usageCount": 0
-  }
+  },
+  ...EXTRA_SUBJECT_QUESTION_BANKS,
 ];
 
 export const INITIAL_BLUEPRINTS: ExamBlueprint[] = [

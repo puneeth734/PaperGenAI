@@ -148,6 +148,13 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
   // Step 4 & 5: Generated Paper & Validation
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [useMultiSet, setUseMultiSet] = useState<boolean>(false);
+  const [paperCount, setPaperCount] = useState<number>(3);
+  const [strictZeroOverlap, setStrictZeroOverlap] = useState<boolean>(false);
+  const [multiSetRotatedNotice, setMultiSetRotatedNotice] = useState<boolean>(false);
+  const [isSavingAllSets, setIsSavingAllSets] = useState<boolean>(false);
+  const [showBatchSaveModal, setShowBatchSaveModal] = useState<boolean>(false);
+  const [batchSavePasscode, setBatchSavePasscode] = useState<string>('');
+  const [batchSaveError, setBatchSaveError] = useState<string>('');
   const [generatedSets, setGeneratedSets] = useState<GeneratedQuestionPaper[]>([]);
   const [activeSetIndex, setActiveSetIndex] = useState<number>(0);
   const [generatedPaper, setGeneratedPaper] = useState<GeneratedQuestionPaper | null>(null);
@@ -427,9 +434,7 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
   // Load preset templates into typed blueprint using official subject modules
   const handleLoadBlueprintTemplate = (type: 'CIE' | 'SEE' | 'CUSTOM') => {
     const resolvedType = isAdmin
-      ? type === 'CIE'
-        ? 'SEE'
-        : type
+      ? type
       : type === 'SEE'
       ? 'CIE'
       : type;
@@ -480,14 +485,9 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
     setTimeout(() => setBlueprintSyncNotice(null), 3000);
   };
 
-  // Switch between role-permitted exam patterns (Admin = SEE only; HOD = CIE only)
+  // Switch between role-permitted exam patterns (Admin = CIE, SEE_MODEL & SEE_MAIN; HOD = CIE only)
   const handleSelectPatternType = (target: 'CIE' | 'SEE_MODEL' | 'SEE_MAIN') => {
-    let safeCat: PaperCategory = target;
-    if (isAdmin) {
-      safeCat = target === 'CIE' ? 'SEE_MAIN' : target;
-    } else {
-      safeCat = 'CIE';
-    }
+    const safeCat: PaperCategory = isAdmin ? target : 'CIE';
 
     const examType: 'CIE' | 'SEE' = safeCat === 'CIE' ? 'CIE' : 'SEE';
     const officialNums = getOfficialModules(selectedSubject).map((m) => m.moduleNumber);
@@ -844,13 +844,9 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
     setCurrentStep(3);
   };
 
-  // Step 3 Handler: Generate Question Paper (Single or Admin-only Multi-Set A/B/C)
+  // Step 3 Handler: Generate Question Paper (Single or Multi-Set 1-10 Papers)
   const buildGenerationPayload = () => {
-    const effectiveCategory: PaperCategory = isAdmin
-      ? paperCategory === 'CIE'
-        ? 'SEE_MAIN'
-        : paperCategory
-      : 'CIE';
+    const effectiveCategory: PaperCategory = isAdmin ? paperCategory : 'CIE';
     const blueprintModules =
       selectedBlueprintModules.length > 0
         ? selectedBlueprintModules
@@ -927,10 +923,17 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
   };
 
   const handleGenerateMultiSets = async () => {
+    const safeCount = Math.min(10, Math.max(1, Math.round(Number(paperCount) || 3)));
+    const targetSetNames = Array.from(
+      { length: safeCount },
+      (_, idx) => `Set ${String.fromCharCode(65 + idx)}`
+    );
+
     setIsGenerating(true);
     setGenerateError('');
     setMissingBankAlert(null);
     setHodWorkflowMsg('');
+    setMultiSetRotatedNotice(false);
 
     try {
       const res = await fetch('/api/paper/generate-sets', {
@@ -939,7 +942,9 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           ...buildGenerationPayload(),
-          sets: ['Set A', 'Set B', 'Set C'],
+          paperCount: safeCount,
+          sets: targetSetNames,
+          strictZeroOverlap,
         }),
       });
 
@@ -968,12 +973,51 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
         setGeneratedSets(setsList);
         setActiveSetIndex(0);
         setGeneratedPaper(setsList[0] || null);
+        setMultiSetRotatedNotice(Boolean(data.rotatedAcrossSets));
         setCurrentStep(4);
       }
     } catch (err: any) {
       setGenerateError(err.message || 'Error generating multi-set question papers');
     } finally {
       setIsGenerating(false);
+    }
+  };
+
+  const handleSaveAllGeneratedSets = async (passcodeToUse?: string) => {
+    if (generatedSets.length === 0) return;
+    if (isAdmin && (!passcodeToUse || passcodeToUse.trim().length < 6)) {
+      setBatchSaveError('Please enter a confidential passcode (min 6 characters) to save all generated sets.');
+      setShowBatchSaveModal(true);
+      return;
+    }
+
+    setIsSavingAllSets(true);
+    setBatchSaveError('');
+    try {
+      const res = await fetch('/api/paper/batch-approve', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          paperIds: generatedSets.map((p) => p.id),
+          passcode: passcodeToUse?.trim() || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setBatchSaveError(data.error || 'Failed to save all generated sets.');
+        if (isAdmin) setShowBatchSaveModal(true);
+        return;
+      }
+
+      setShowBatchSaveModal(false);
+      setBatchSavePasscode('');
+      setHodWorkflowMsg(data.message || `Saved all ${generatedSets.length} question paper sets successfully.`);
+      onPaperApproved();
+    } catch {
+      setBatchSaveError('Network error saving generated paper sets.');
+    } finally {
+      setIsSavingAllSets(false);
     }
   };
 
@@ -1663,7 +1707,7 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
                 </p>
               </div>
 
-              {/* Pattern Presets Toggle (Admin = SEE only; HOD = CIE only) */}
+              {/* Pattern Presets Toggle (Admin = CIE, SEE Model & SEE Main; HOD = CIE only) */}
               <HorizontalScrollNav
                 activeKey={paperCategory}
                 ariaLabel="Official exam pattern presets"
@@ -1671,7 +1715,7 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
                 trackClassName="gap-2 py-0.5"
               >
                 <span className="text-xs font-semibold text-slate-600 shrink-0 whitespace-nowrap">Paper Type:</span>
-                {!isAdmin && (
+                {(isAdmin || isHod) && (
                   <button
                     type="button"
                     onClick={() => handleSelectPatternType('CIE')}
@@ -2361,7 +2405,7 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
                     trackClassName="gap-2 py-0.5"
                   >
                     <span className="text-[11px] font-semibold text-amber-800 shrink-0 whitespace-nowrap">Quick Presets:</span>
-                    {!isAdmin && (
+                    {(isAdmin || isHod) && (
                       <button
                         type="button"
                         onClick={() => handleLoadBlueprintTemplate('CIE')}
@@ -2537,42 +2581,95 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
               </div>
             )}
 
-            {/* Paper Set Generation Mode Selector (Admin Only — Multiple Paper Generation removed from HOD) */}
-            {isAdmin && (
-              <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-lg flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
-                <div>
-                  <div className="font-bold text-slate-900 flex items-center gap-1.5">
-                    <Layers className="w-4 h-4 text-indigo-600 shrink-0" />
-                    <span>Examination Paper Set Generation Mode (Admin Only)</span>
+            {/* Paper Set Generation Mode Selector (Both Admin & HOD: Single Paper or Custom N-Set Batch) */}
+            {(isAdmin || isHod) && (
+              <div className="p-4 bg-slate-50 border border-slate-200 rounded-lg space-y-3 text-xs">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <div className="font-bold text-slate-900 flex items-center gap-1.5">
+                      <Layers className="w-4 h-4 text-indigo-600 shrink-0" />
+                      <span>Examination Paper Set Generation Mode</span>
+                    </div>
+                    <p className="text-[11px] text-slate-600 mt-0.5">
+                      Generate a single paper or select how many paper sets (1–10) to generate for {selectedSubject?.code || 'this course'} in one click, each with its own solution key &amp; marking scheme.
+                    </p>
                   </div>
-                  <p className="text-[11px] text-slate-600 mt-0.5">
-                    Generate a single question paper or three distinct non-overlapping sets (Set A, Set B, Set C) with individual answer keys and valuation schemes.
-                  </p>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setUseMultiSet(false)}
+                      className={`px-3 py-1.5 rounded-md font-semibold border cursor-pointer transition-colors ${
+                        !useMultiSet
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                      }`}
+                    >
+                      Single Paper
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setUseMultiSet(true)}
+                      className={`px-3 py-1.5 rounded-md font-semibold border cursor-pointer transition-colors ${
+                        useMultiSet
+                          ? 'bg-indigo-600 text-white border-indigo-600'
+                          : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                      }`}
+                    >
+                      Multiple Sets (Set A – Set {String.fromCharCode(64 + Math.min(10, Math.max(1, paperCount)))})
+                    </button>
+                  </div>
                 </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setUseMultiSet(false)}
-                    className={`px-3 py-1.5 rounded-md font-semibold border cursor-pointer transition-colors ${
-                      !useMultiSet
-                        ? 'bg-slate-900 text-white border-slate-900'
-                        : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
-                    }`}
-                  >
-                    Single Set
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setUseMultiSet(true)}
-                    className={`px-3 py-1.5 rounded-md font-semibold border cursor-pointer transition-colors ${
-                      useMultiSet
-                        ? 'bg-indigo-600 text-white border-indigo-600'
-                        : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
-                    }`}
-                  >
-                    Multi-Set (Set A / B / C)
-                  </button>
-                </div>
+
+                {useMultiSet && (
+                  <div className="pt-3 border-t border-slate-200 flex flex-col md:flex-row md:items-center justify-between gap-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-slate-800">Number of Papers to Generate:</span>
+                      {[2, 3, 4, 5, 6].map((cnt) => (
+                        <button
+                          key={cnt}
+                          type="button"
+                          onClick={() => setPaperCount(cnt)}
+                          className={`px-2.5 py-1 rounded-md font-mono font-bold border cursor-pointer transition-colors ${
+                            paperCount === cnt
+                              ? 'bg-indigo-600 text-white border-indigo-600'
+                              : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
+                          }`}
+                        >
+                          {cnt} Sets
+                        </button>
+                      ))}
+                      <div className="flex items-center gap-1.5 ml-1">
+                        <label htmlFor="multi-set-count" className="text-[11px] text-slate-600 font-medium">
+                          Custom (1–10):
+                        </label>
+                        <input
+                          id="multi-set-count"
+                          type="number"
+                          min={1}
+                          max={10}
+                          value={paperCount}
+                          onChange={(e) => {
+                            const val = parseInt(e.target.value, 10);
+                            if (!Number.isNaN(val)) {
+                              setPaperCount(Math.min(10, Math.max(1, val)));
+                            }
+                          }}
+                          className="w-16 px-2 py-1 border border-slate-300 rounded-md bg-white font-mono font-bold text-slate-900 text-center focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                        />
+                      </div>
+                    </div>
+
+                    <label className="inline-flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer select-none">
+                      <input
+                        type="checkbox"
+                        checked={strictZeroOverlap}
+                        onChange={(e) => setStrictZeroOverlap(e.target.checked)}
+                        className="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                      />
+                      <span>Strict zero-overlap only across sets (fails if bank pool runs out)</span>
+                    </label>
+                  </div>
+                )}
               </div>
             )}
 
@@ -2586,21 +2683,31 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
               </button>
 
               <button
-                onClick={isAdmin && useMultiSet ? handleGenerateMultiSets : handleGeneratePaper}
+                onClick={(isAdmin || isHod) && useMultiSet ? handleGenerateMultiSets : handleGeneratePaper}
                 disabled={isGenerating}
                 className="w-full sm:w-auto px-5 sm:px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold rounded-md shadow-md transition-all flex items-center justify-center gap-2 text-center cursor-pointer"
               >
                 {isGenerating ? (
                   <>
                     <RefreshCw className="w-4 h-4 animate-spin shrink-0" />
-                    <span>{isAdmin && useMultiSet ? 'Generating Set A, B & C...' : 'Building Paper from Question Bank...'}</span>
+                    <span>
+                      {(isAdmin || isHod) && useMultiSet
+                        ? `Generating ${paperCount} Paper Set(s)...`
+                        : 'Building Paper from Question Bank...'}
+                    </span>
                   </>
                 ) : (
                   <>
                     <Sparkles className="w-4 h-4 shrink-0" />
                     <span>
-                      {isAdmin && useMultiSet
-                        ? 'Generate Set A, Set B & Set C Papers'
+                      {(isAdmin || isHod) && useMultiSet
+                        ? `Generate ${paperCount} ${
+                            paperCategory === 'SEE_MAIN'
+                              ? 'SEE Main'
+                              : paperCategory === 'SEE_MODEL'
+                              ? 'SEE Model'
+                              : 'CIE'
+                          } Paper Sets`
                         : paperCategory === 'SEE_MAIN'
                         ? 'Generate Confidential SEE Main Paper'
                         : paperCategory === 'SEE_MODEL'
@@ -2618,15 +2725,42 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
       {/* STEP 4: ACADEMIC VERIFICATION & PAPER REVIEW */}
       {currentStep === 4 && generatedPaper && (
         <div className="space-y-6 w-full min-w-0">
-          {/* Multi-Set Switcher when Set A / B / C generated */}
+          {/* Multi-Set Switcher when multiple sets are generated */}
           {generatedSets.length > 1 && (
-            <div className="bg-white border border-indigo-200 rounded-lg p-3.5 shadow-xs flex flex-wrap items-center justify-between gap-3">
-              <div className="text-xs">
-                <span className="font-bold text-indigo-950">Multi-Set Examination Batch Ready</span>
-                <span className="text-slate-500 ml-2">
-                  Switch between Set A, Set B, and Set C to inspect distinct questions and valuation schemes.
-                </span>
+            <div className="bg-white border border-indigo-200 rounded-lg p-3.5 shadow-xs space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="text-xs min-w-0">
+                  <span className="font-bold text-indigo-950">
+                    {generatedSets.length}-Set Examination Batch Ready
+                  </span>
+                  <span className="text-slate-600 ml-2">
+                    Switch between sets to inspect questions and valuation schemes, or save all {generatedSets.length} sets together.
+                  </span>
+                  {multiSetRotatedNotice && (
+                    <div className="text-[11px] text-amber-800 mt-1">
+                      Note: Sets beyond unique bank pool rotated least-used module questions (zero duplicates inside any individual set).
+                    </div>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  disabled={isSavingAllSets}
+                  onClick={() => {
+                    if (isAdmin) {
+                      setBatchSaveError('');
+                      setShowBatchSaveModal(true);
+                    } else {
+                      handleSaveAllGeneratedSets();
+                    }
+                  }}
+                  className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-md text-xs font-bold shadow-xs flex items-center gap-1.5 cursor-pointer shrink-0"
+                >
+                  <Save className="w-3.5 h-3.5 shrink-0" />
+                  <span>{isSavingAllSets ? 'Saving Sets...' : `Save All ${generatedSets.length} Sets`}</span>
+                </button>
               </div>
+
               <div className="flex flex-wrap items-center gap-1.5">
                 {generatedSets.map((setPaper, idx) => (
                   <button
@@ -2692,7 +2826,7 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
               >
                 <button
                   type="button"
-                  onClick={isAdmin && useMultiSet ? handleGenerateMultiSets : handleGeneratePaper}
+                  onClick={(isAdmin || isHod) && useMultiSet ? handleGenerateMultiSets : handleGeneratePaper}
                   disabled={isGenerating}
                   className="shrink-0 whitespace-nowrap px-3 py-1.5 border border-slate-300 text-xs font-medium text-slate-700 rounded-md hover:bg-slate-50 transition-colors flex items-center justify-center gap-1.5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-inset"
                 >
@@ -3169,6 +3303,80 @@ export const GeneratePaperWorkflow: React.FC<Props> = ({
                 </button>
               </div>
             </div>
+          </div>
+        </div>
+      )}
+      {/* Admin Batch Passcode Modal for Saving All N Sets */}
+      {showBatchSaveModal && (
+        <div className="no-print fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl shadow-2xl max-w-md w-full border border-slate-200 overflow-hidden">
+            <div className="px-5 py-3.5 bg-slate-900 text-white flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Lock className="w-4 h-4 text-emerald-400" />
+                <h4 className="font-bold text-sm">
+                  Save &amp; Seal {generatedSets.length} Paper Sets
+                </h4>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowBatchSaveModal(false);
+                  setBatchSaveError('');
+                }}
+                className="text-slate-300 hover:text-white cursor-pointer"
+                aria-label="Close modal"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleSaveAllGeneratedSets(batchSavePasscode);
+              }}
+              className="p-5 space-y-4 text-xs"
+            >
+              <p className="text-slate-600 leading-relaxed">
+                Set a confidential passcode (min 6 characters) to lock and store all{' '}
+                <strong>{generatedSets.length} generated sets</strong> inside Admin Paper Collection.
+              </p>
+              {batchSaveError && (
+                <div className="p-2.5 bg-rose-50 border border-rose-200 rounded text-rose-700 flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{batchSaveError}</span>
+                </div>
+              )}
+              <div>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Confidential Passcode *
+                </label>
+                <input
+                  type="password"
+                  value={batchSavePasscode}
+                  onChange={(e) => setBatchSavePasscode(e.target.value)}
+                  placeholder="Minimum 6 characters..."
+                  className="w-full px-3 py-2 border border-slate-300 rounded-md font-mono text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  required
+                  minLength={6}
+                />
+              </div>
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  onClick={() => setShowBatchSaveModal(false)}
+                  className="px-3.5 py-2 border border-slate-300 rounded-md text-slate-700 hover:bg-slate-50 font-semibold cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={isSavingAllSets}
+                  className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded-md font-bold cursor-pointer"
+                >
+                  {isSavingAllSets ? 'Saving...' : `Lock & Save ${generatedSets.length} Sets`}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

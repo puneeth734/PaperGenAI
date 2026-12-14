@@ -300,7 +300,7 @@ export const OfficialPaperPrintView: React.FC<Props> = ({
   };
 
   const handleApprove = () => {
-    if (isAdminOrDefault && paper.examType === 'SEE') {
+    if (isAdminOrDefault) {
       if (paper.passcodeConfigured) {
         submitSaveToPaperCollection();
       } else {
@@ -771,7 +771,7 @@ export const OfficialPaperPrintView: React.FC<Props> = ({
             </span>
           )}
 
-          {isAdminOrDefault && paper.examType === 'SEE' ? (
+          {isAdminOrDefault ? (
             !isSavedInCollection ? (
               <button
                 type="button"

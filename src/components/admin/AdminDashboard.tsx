@@ -2981,13 +2981,13 @@ export const AdminDashboard: React.FC<Props> = ({ currentUser }) => {
             <div className="no-print flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-4">
               <div className="min-w-0">
                 <span className="text-[11px] font-mono uppercase tracking-wider text-indigo-600 font-bold">
-                  Controller of Examinations · Semester End Examination (SEE) Only
+                  Controller of Examinations · SEE &amp; CIE Paper Suite
                 </span>
                 <h3 className="text-base sm:text-lg font-bold text-slate-900 mt-0.5">
-                  Semester End Examination (SEE) Question Paper Generator
+                  Examination Question Paper Generator (SEE &amp; CIE)
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  Generate single or multi-set (Set A / B / C) SEE Model &amp; confidential SEE Main papers from verified Question Bank records, or run multi-subject batch SEE generation. Set a passcode and save generated papers to your Paper Collection to inspect or print copies anytime.
+                  Generate single or custom multi-set (Set A, B, C, ... N papers in one click) CIE, SEE Model, and confidential SEE Main papers from verified Question Bank records, or run multi-subject batch SEE generation. Set a passcode and save generated papers to your Paper Collection to inspect or print copies anytime.
                 </p>
               </div>
 
@@ -3002,7 +3002,7 @@ export const AdminDashboard: React.FC<Props> = ({ currentUser }) => {
                   }`}
                 >
                   <Sparkles className="w-3.5 h-3.5" />
-                  <span>Blueprint & Set A/B/C</span>
+                  <span>Blueprint, CIE &amp; Multi-Set</span>
                 </button>
                 <button
                   type="button"
@@ -3026,7 +3026,7 @@ export const AdminDashboard: React.FC<Props> = ({ currentUser }) => {
                   <strong>Paper Collection &amp; Security:</strong>{' '}
                   {paperHistory.length > 0 ? (
                     <span className="font-mono text-emerald-700 font-semibold">
-                      {paperHistory.length} passcode-protected SEE paper(s) saved in Paper Collection.
+                      {paperHistory.length} passcode-protected paper(s) saved in Paper Collection.
                     </span>
                   ) : (
                     <span className="text-slate-600">
@@ -3051,7 +3051,7 @@ export const AdminDashboard: React.FC<Props> = ({ currentUser }) => {
                 blueprints={blueprints}
                 onPaperApproved={() => {
                   loadAllData();
-                  showSuccess('SEE question paper saved & locked in Paper Collection.');
+                  showSuccess('Question paper saved & locked in Paper Collection.');
                   setActiveSection('paperSecurity');
                 }}
               />
@@ -3075,7 +3075,7 @@ export const AdminDashboard: React.FC<Props> = ({ currentUser }) => {
       ========================================================================= */}
       {activeSection === 'paperSecurity' && (
         <div className="space-y-4 min-w-0">
-          {/* Saved SEE Paper Collection (Always prompts for passcode on open) */}
+          {/* Saved Paper Collection (Always prompts for passcode on open) */}
           <div className="bg-white border border-slate-200 rounded-xl p-4 sm:p-5 shadow-xs space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3">
               <div>
@@ -3084,10 +3084,10 @@ export const AdminDashboard: React.FC<Props> = ({ currentUser }) => {
                 </span>
                 <h3 className="text-base font-bold text-slate-900 mt-0.5 flex items-center gap-2">
                   <Lock className="w-4 h-4 text-emerald-600" />
-                  <span>Admin Paper Collection (Saved SEE Papers)</span>
+                  <span>Admin Paper Collection (Saved SEE &amp; CIE Papers)</span>
                 </h3>
                 <p className="text-xs text-slate-500 mt-0.5">
-                  All saved Semester End Examination (SEE) papers and their Scheme &amp; Solutions live exclusively here. Papers are never shared inside the app with HODs or faculty — enter your set passcode to open, inspect, and download Question Paper &amp; Scheme PDFs when needed.
+                  All saved examination papers (SEE Main, SEE Model, and CIE) and their Scheme &amp; Solutions live exclusively here. Papers are never shared inside the app with HODs or faculty — enter your set passcode to open, inspect, and download Question Paper &amp; Scheme PDFs when needed.
                 </p>
               </div>
               <button
@@ -3105,14 +3105,14 @@ export const AdminDashboard: React.FC<Props> = ({ currentUser }) => {
                 <Lock className="w-6 h-6 text-slate-400 mx-auto" />
                 <div className="font-semibold text-slate-700">No Papers Saved in Paper Collection Yet</div>
                 <p>
-                  Generate a SEE paper in <strong>Paper Generation</strong>, review it in Official Print, and click <strong>Save to Paper Collection</strong> with a confidential passcode.
+                  Generate a SEE or CIE paper in <strong>Paper Generation</strong>, review it in Official Print, and click <strong>Save to Paper Collection</strong> with a confidential passcode.
                 </p>
               </div>
             ) : (
               <div className="space-y-3">
                 {paperHistory.map((paper) => {
                   const status = paper.workflowStatus || 'DRAFT';
-                  const category = paper.paperCategory || (paper.isConfidential ? 'SEE_MAIN' : 'SEE_MODEL');
+                  const category = paper.paperCategory || (paper.examType === 'CIE' ? 'CIE' : paper.isConfidential ? 'SEE_MAIN' : 'SEE_MODEL');
                   const hasPasscode = Boolean(paper.passcodeConfigured);
                   const isEditorOpen = openPasscodeEditorId === paper.id;
 
@@ -3129,10 +3129,12 @@ export const AdminDashboard: React.FC<Props> = ({ currentUser }) => {
                               className={`font-mono text-[11px] font-bold px-2 py-0.5 rounded border ${
                                 category === 'SEE_MAIN'
                                   ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                  : category === 'CIE'
+                                  ? 'bg-amber-50 text-amber-800 border-amber-200'
                                   : 'bg-indigo-50 text-indigo-700 border-indigo-200'
                               }`}
                             >
-                              {category === 'SEE_MAIN' ? 'SEE MAIN · CONFIDENTIAL' : 'SEE MODEL'}
+                              {category === 'SEE_MAIN' ? 'SEE MAIN · CONFIDENTIAL' : category === 'CIE' ? 'CIE · INTERNAL' : 'SEE MODEL'}
                             </span>
                             {paper.paperSet && (
                               <span className="font-mono font-bold text-purple-700 bg-purple-50 px-2 py-0.5 rounded border border-purple-200">
